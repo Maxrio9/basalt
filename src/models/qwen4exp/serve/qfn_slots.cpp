@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
+#include "qfn_slot_reset.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -33,11 +34,16 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    if (bslot_ss.empty()) {
-        // Solo/deterministic parity: settle any async post-verify commit before zeroing ss on main_cs.
-        if (!commit_settle(e) || !ver.wait_commit(e)) return false;
-        if (mtp_on && !mtp.idle(e)) return false;
-    }
+    return reset_slot_state(slot_state(b), solo_b_ == b ? solo_bound_ : nullptr,
+        [&] {
+            // A lone slot in a pool can still have a deferred solo commit to this state.
+            if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+            return !mtp_on || mtp.idle(e);
+        },
+        [&] { return clear_slot(b, e); });
+}
+
+bool QfnEngine::clear_slot(int b, std::string& e) {
     if (!mrope_host.empty() && !vis_set(b, {}, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
