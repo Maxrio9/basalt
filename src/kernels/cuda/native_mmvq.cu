@@ -1880,6 +1880,99 @@ __global__ void __launch_bounds__(256) native_q80_mma_kernel(const Q80Block* __r
     q80_mma_body(w, x, y, n_in, n_out, ncols, int(blockIdx.x));
 }
 
+// The 2048-wide head has exactly two K blocks per reference lane. Cache their
+// weight fragments in registers and reuse them across every eight-column tile.
+constexpr int Q80_WIDE_N_IN = 2048;
+constexpr int Q80_WIDE_NB = Q80_WIDE_N_IN / 32;
+constexpr int Q80_WIDE_MAX_COLS = 64;
+
+__global__ void __launch_bounds__(256) native_q80_mma_wide_kernel(const Q80Block* __restrict__ w,
+                                                                  const Q81Block* __restrict__ x,
+                                                                  float* __restrict__ y, int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float s_part[8 * 16 * 33];
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int row0 = int(blockIdx.x) * 16;
+    const Q80Block* wa = w + (size_t) min(row0 + g, n_out - 1) * Q80_WIDE_NB;
+    const Q80Block* wb = w + (size_t) min(row0 + g + 8, n_out - 1) * Q80_WIDE_NB;
+    QmA weights[4][2];
+#pragma unroll
+    for (int yy = 0; yy < 4; ++yy) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int kbx = wp + 8 * yy + 32 * j;
+            weights[yy][j] = {load_int_b2(wa[kbx].qs, t), load_int_b2(wb[kbx].qs, t),
+                             load_int_b2(wa[kbx].qs, 4 + t), load_int_b2(wb[kbx].qs, 4 + t),
+                             wa[kbx].d, wb[kbx].d};
+        }
+    }
+    pdl_launch_dependents();
+    pdl_wait();
+    const bool lo = t < 2;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int cols = min(8, ncols - c0);
+        const Q81Block* tile = x + (size_t) c0 * Q80_WIDE_NB;
+        const Q81Block* xg = tile + min(g, cols - 1) * Q80_WIDE_NB;
+        const Q81Block* xc0 = tile + min(2 * t, cols - 1) * Q80_WIDE_NB;
+        const Q81Block* xc1 = tile + min(2 * t + 1, cols - 1) * Q80_WIDE_NB;
+        float v[4][4];
+#pragma unroll
+        for (int yy = 0; yy < 4; ++yy) {
+            float acc[4][4] = {};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int kbx = wp + 8 * yy + 32 * j;
+                const QmA& a = weights[yy][j];
+                const uint32_t b0 = g < cols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[t] : 0u;
+                const uint32_t b1 = g < cols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[4 + t] : 0u;
+                const float dx0 = __low2float(xc0[kbx].ds), dx1 = __low2float(xc1[kbx].ds);
+#pragma unroll
+                for (int grp = 0; grp < 4; ++grp) {
+                    const bool mine = (grp & 1) ? !lo : lo, hi = grp >= 2;
+                    const uint32_t m0 = mine && !hi ? (uint32_t) a.a0 : 0u, m1 = mine && !hi ? (uint32_t) a.a1 : 0u;
+                    const uint32_t m2 = mine && hi ? (uint32_t) a.a2 : 0u, m3 = mine && hi ? (uint32_t) a.a3 : 0u;
+                    int si[4];
+                    qm_mma(si, m0, m1, m2, m3, b0, b1);
+                    acc[grp][0] += a.da * dx0 * float(si[0]);
+                    acc[grp][1] += a.da * dx1 * float(si[1]);
+                    acc[grp][2] += a.db * dx0 * float(si[2]);
+                    acc[grp][3] += a.db * dx1 * float(si[3]);
+                }
+            }
+#pragma unroll
+            for (int grp = 0; grp < 4; ++grp)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) v[grp][q] = yy == 0 ? acc[grp][q] : v[grp][q] + acc[grp][q];
+        }
+        // Keep the original chain order and the 16, 8, 4, 2, 1 butterfly.
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int row = g + 8 * (q >> 1), col = 2 * t + (q & 1);
+                s_part[(col * 16 + row) * 33 + 4 * wp + grp] = v[grp][q];
+            }
+        __syncthreads();
+        if (tid < 16 * cols) {
+            const int row = tid % 16, col = tid / 16;
+            const float* p = s_part + (col * 16 + row) * 33;
+            float r16[16], r8[8], r4[4];
+#pragma unroll
+            for (int l = 0; l < 16; ++l) r16[l] = p[l] + p[l + 16];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) r8[l] = r16[l] + r16[l + 8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) r4[l] = r8[l] + r8[l + 4];
+            const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];
+            if (row0 + row < n_out) y[(size_t) (c0 + col) * n_out + row0 + row] = r2a + r2b;
+        }
+        __syncthreads();  // do not overwrite partials until every output lane has read them
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
@@ -2705,6 +2798,18 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
+        if (ggml_type == 8 && g_multi_exact && n_in == Q80_WIDE_N_IN && n_out >= 65536 &&
+            ncols <= Q80_WIDE_MAX_COLS && mmvq_mma_sms() > 0) {
+            validate_pointer(weights);
+            validate_pointer(x_q8_1);
+            validate_pointer(y);
+            validate_stream(stream);
+            launch_pdl(native_q80_mma_wide_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0,
+                       static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights),
+                       static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+            launch_check();
+            return;
+        }
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
         if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
