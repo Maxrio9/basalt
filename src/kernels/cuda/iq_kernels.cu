@@ -2307,6 +2307,113 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 
 // native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
 // block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
+// 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
+// and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
+// the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
+// every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
+// KC > 0: K == KC at compile time (unrolled, as row_dot_multi's KC).
+template<int TY, int NC, bool EXACT_N = false, int KC = 0>
+__device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                             int K, int t, float (&s)[NC]) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    float a[4][NC];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+        const auto call = [&](int k) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::load(row, kbx, iqs);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+        };
+        if constexpr (KC > 0) {
+#pragma unroll
+            for (int k = t + 8 * i; k < KC; k += 32) call(k);
+        } else {
+            for (int k = t + 8 * i; k < K; k += 32) call(k);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
+template<int TD, int NC, bool EX, bool PRE, int HB>
+__device__ __forceinline__ void down_sub8_dot(const uint8_t* wr, const block_q8_1* s_hq, const int (&off)[NC], int n,
+                                              int t, float (&s)[NC], bool use_pre, const typename Split<TD>::W* pre) {
+    if constexpr (HB == 20) {
+        if constexpr (PRE) {
+            if (use_pre) row_dot_40_sub8<TD, NC, EX, true>(wr, s_hq, off, n, t, s, pre);
+            else row_dot_40_sub8<TD, NC, EX>(wr, s_hq, off, n, t, s);
+        } else {
+            row_dot_40_sub8<TD, NC, EX>(wr, s_hq, off, n, t, s);
+        }
+    } else {
+        row_dot_sub8<TD, NC, EX, 32>(wr, s_hq, off, n, 32, t, s);
+    }
+}
+
+template<int TD, bool PRE, int HB>
+__device__ __forceinline__ void down_multi_sub8(int ng, const unsigned long long* __restrict__ grp_ptr,
+                                                const int32_t* __restrict__ grp_start,
+                                                const int32_t* __restrict__ ent_dst,
+                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                float* __restrict__ out, uint32_t* s_hq_buf, bool pre_ok,
+                                                const typename Split<TD>::W* pre) {
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int t = threadIdx.x & 7;
+    const bool valid_r = (r < L.n_embd);
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            const bool use_pre = PRE && pre_ok && g == blockIdx.y && e == e0;
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * HB);
+            const int words = n * (HB * 9);
+            __syncthreads();
+            for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+            __syncthreads();
+            if (valid_r) {
+                if (n == 1) {
+                    const int off1[1] = { 0 };
+                    float s1[1];
+                    down_sub8_dot<TD, 1, true, PRE, HB>(wr, s_hq, off1, 1, t, s1, use_pre, pre);
+                    tail_scale<TD>(s1, sc);
+                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { 0, HB };
+                    float s2[2];
+                    down_sub8_dot<TD, 2, true, PRE, HB>(wr, s_hq, off2, 2, t, s2, use_pre, pre);
+                    tail_scale<TD>(s2, sc);
+                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * HB;
+                    float s[GRP_NC];
+                    down_sub8_dot<TD, GRP_NC, false, PRE, HB>(wr, s_hq, off, n, t, s, use_pre, pre);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
+            }
+        }
+    }
+}
+
 template<int TD, bool DEP = false, int KC = 0>
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
@@ -2338,7 +2445,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         }
     }
     if constexpr (DEP) {
-        const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
+        const int rows = (L.n_ff == 640 || (kDown40<TD> && L.n_ff == 512)) ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
@@ -2348,61 +2455,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
     __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
     const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row either way: 8 lanes a row
+    if constexpr (kDown40<TD>) {   // K = 40 or K = 32 calls per row either way: 8 lanes a row
         if (hb == 20) {
-            const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
-            const int t = threadIdx.x & 7;
-            const bool valid_r = (r < L.n_embd);
-            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
-            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
-            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-                const int e0 = grp_start[g], e1 = grp_start[g + 1];
-                [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-                for (int e = e0; e < e1; e += GRP_NC) {
-                    const int n = min(GRP_NC, e1 - e);
-                    const bool use_pre = PRE && pre_ok && g == blockIdx.y && e == e0;
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                    const int words = n * (20 * 9);
-                    __syncthreads();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    __syncthreads();
-                    if (valid_r) {
-                        if (n == 1) {
-                            const int off1[1] = { 0 };
-                            float s1[1];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, 1, true, true>(wr, s_hq, off1, 1, t, s1, pre);
-                                else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            } else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            tail_scale<TD>(s1, sc);
-                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-                        } else if (n == 2) {
-                            const int off2[2] = { 0, 20 };
-                            float s2[2];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, 2, true, true>(wr, s_hq, off2, 2, t, s2, pre);
-                                else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            } else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            tail_scale<TD>(s2, sc);
-                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
-                        } else {
-                            int off[GRP_NC];
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
-                            float s[GRP_NC];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, GRP_NC, false, true>(wr, s_hq, off, n, t, s, pre);
-                                else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                            } else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                            tail_scale<TD>(s, sc);
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c)
-                                if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
-                        }
-                    }
-                }
-            }
+            down_multi_sub8<TD, PRE, 20>(ng, grp_ptr, grp_start, ent_dst, hq, L, out, s_hq_buf, pre_ok, pre);
+            return;
+        }
+        if (hb == 16) {
+            down_multi_sub8<TD, PRE, 16>(ng, grp_ptr, grp_start, ent_dst, hq, L, out, s_hq_buf, pre_ok, pre);
             return;
         }
     } else if constexpr (TD == 42) {
@@ -2519,45 +2578,6 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
                 }
             }
-        }
-    }
-}
-
-// 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
-// and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
-// the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
-// every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
-// KC > 0: K == KC at compile time (unrolled, as row_dot_multi's KC).
-template<int TY, int NC, bool EXACT_N = false, int KC = 0>
-__device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                             int K, int t, float (&s)[NC]) {
-    using F = Fmt<TY>;
-    using S = Split<TY>;
-    float a[4][NC];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-#pragma unroll
-        for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
-        const auto call = [&](int k) {
-            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-            const typename S::W w = S::load(row, kbx, iqs);
-#pragma unroll
-            for (int c = 0; c < NC; ++c)
-                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
-        };
-        if constexpr (KC > 0) {
-#pragma unroll
-            for (int k = t + 8 * i; k < KC; k += 32) call(k);
-        } else {
-            for (int k = t + 8 * i; k < K; k += 32) call(k);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (EXACT_N || c < n) {
-            s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
         }
     }
 }
@@ -3234,6 +3254,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    if constexpr (TG == 40) {   // kA3b n_embd 2048 (NVFP4 rows of 128 calls): unrolled row + PDL launch dependents
+        if (!g_old_kernels && L.n_embd == 2048) {
+            native_gu_multi_kernel<40, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
         if (!g_old_kernels && L.n_embd == 2048) {
             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3307,7 +3333,7 @@ namespace {
 // gate/up runs CT 2 from kStreamWide entries (the per-tile kernels are as fast below, with the same bits); NVFP4 down and
 // MXFP8 at every row count (their bits are these kernels').
 constexpr int64_t kStreamWide = 160;
-template<int TY, int CT>
+template<int TY, int K, int CT>
 __global__ void __launch_bounds__(256, CT == 1 ? 2 : 1) native_gu_stream_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                                 const int32_t* __restrict__ grp_start,
                                                                                 const int32_t* __restrict__ n_groups,
@@ -3317,11 +3343,11 @@ __global__ void __launch_bounds__(256, CT == 1 ? 2 : 1) native_gu_stream_kernel(
                                                                                 float* __restrict__ gate,
                                                                                 float* __restrict__ up) {
     extern __shared__ __align__(128) uint8_t gu_smem[];
-    expert_stream_stage<TY, 2304, true, false, CT>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, gu_smem, grp_ptr,
-                                                   grp_start, n_groups, ent_tok, xq, L, gate, up);
+    expert_stream_stage<TY, K, true, false, CT>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, gu_smem, grp_ptr,
+                                                grp_start, n_groups, ent_tok, xq, L, gate, up);
 }
 
-template<int TY, bool DEP, int CT>
+template<int TY, int K, bool DEP, int CT>
 __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                     const int32_t* __restrict__ grp_start,
                                                                     const int32_t* __restrict__ n_groups,
@@ -3330,8 +3356,8 @@ __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsign
                                                                     NativeExpertLayout L,
                                                                     float* __restrict__ out) {
     extern __shared__ __align__(128) uint8_t dn_smem[];
-    expert_stream_stage<TY, 1152, false, DEP, CT>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, dn_smem, grp_ptr,
-                                                  grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+    expert_stream_stage<TY, K, false, DEP, CT>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, dn_smem, grp_ptr,
+                                               grp_start, n_groups, ent_dst, hq, L, out, nullptr);
 }
 
 // The SMs of the current device: the persistent grids take as many blocks as fit on every one.
@@ -3344,52 +3370,54 @@ int sm_count() {
 }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
-template<int TY, int CT>
+template<int TY, int K_GU, int K_DN, int CT>
 bool stream_smem_one() {
-    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 2304, true, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess;
+    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, K_GU, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_GU, true, CT>) == cudaSuccess &&
+           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_DN, false, CT>) == cudaSuccess &&
+           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_DN, false, CT>) == cudaSuccess;
 }
 void stream_smem() {
     static bool set[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (set[dev]) return;
-    set[dev] = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
+    set[dev] = stream_smem_one<40, 2304, 1152, 1>() && stream_smem_one<40, 2304, 1152, 2>() &&
+               stream_smem_one<40, 2048, 512, 1>() && stream_smem_one<40, 2048, 512, 2>() &&
+               stream_smem_one<46, 2304, 1152, 1>() && stream_smem_one<46, 2304, 1152, 2>();
 }
 
-template<int TY, int CT>
+template<int TY, int K, int CT>
 void launch_gu_stream(cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
     stream_smem();
-    native_gu_stream_kernel<TY, CT><<<(CT == 1 ? 2 : 1) * sm_count(), 256, kNvSmemBytes<TY, 2304, true, CT>, s>>>(
+    native_gu_stream_kernel<TY, K, CT><<<(CT == 1 ? 2 : 1) * sm_count(), 256, kNvSmemBytes<TY, K, true, CT>, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
-template<int TY, int CT>
+template<int TY, int K, int CT>
 void launch_down_stream(cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                         const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                         float* out) {
     stream_smem();
     const dim3 gm((unsigned) (2 * sm_count()));
-    constexpr size_t smem = kNvSmemBytes<TY, 1152, false, CT>;
-    if (chain) launch_dependent_smem(native_down_stream_kernel<TY, true, CT>, gm, smem, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else native_down_stream_kernel<TY, false, CT><<<gm, 256, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    constexpr size_t smem = kNvSmemBytes<TY, K, false, CT>;
+    if (chain) launch_dependent_smem(native_down_stream_kernel<TY, K, true, CT>, gm, smem, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else native_down_stream_kernel<TY, K, false, CT><<<gm, 256, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
-template<int TY>
+template<int TY, int K>
 void gu_stream(int64_t cap_entries, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate,
                float* up) {
-    if (cap_entries < kStreamWide) launch_gu_stream<TY, 1>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    else launch_gu_stream<TY, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    if (cap_entries < kStreamWide) launch_gu_stream<TY, K, 1>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    else launch_gu_stream<TY, K, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
-template<int TY>
+template<int TY, int K>
 void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
-    if (cap_entries < kStreamWide) launch_down_stream<TY, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    if (cap_entries < kStreamWide) launch_down_stream<TY, K, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else launch_down_stream<TY, K, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace
 
@@ -3706,10 +3734,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
     } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
-               L.n_embd == 2304 && L.n_ff % 16 == 0) {
-        launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+               (L.n_embd == 2304 || L.n_embd == 2048) && L.n_ff % 16 == 0) {
+        if (L.n_embd == 2304) launch_gu_stream<40, 2304, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else launch_gu_stream<40, 2048, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
-        gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
+        gu_stream<46, 2304>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
 #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1); break;
@@ -3760,12 +3789,21 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
-    const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    const int d_rows = !g_old_kernels
+        ? (kDown40Type(L.d_type) && (L.n_ff == 640 || L.n_ff == 512) ? 32 : (L.d_type == 42 && L.n_ff == 640 ? 16 : 8))
+        : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
-        down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    // kA3b's 2048 x 512 NVFP4 down takes the TMA+MMA stream kernel on batched windows only: a call of a few rows (a solo
+    // c=1 window) keeps the grouped sub8 kernel, which costs it nothing to set up.  The kernels give the same bits (v1 parity,
+    // native_grouped_parity), so the choice by width keeps a column's value independent of T.  --exp a3b_down_stream_min=N:
+    // the fewest entries (rows x experts per row) that stream; the default 65 is more than 8 rows at top-8 routing.
+    static const int64_t a3b_down_stream_min = (int64_t) basalt::core::exp_flag("a3b_down_stream_min", 65.0);
+    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups &&
+        (L.n_ff == 1152 || (L.n_ff == 512 && cap_entries >= a3b_down_stream_min)) && L.n_embd % 32 == 0) {
+        if (L.n_ff == 1152) down_stream<40, 1152>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else down_stream<40, 512>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
-        down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+        down_stream<46, 1152>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)

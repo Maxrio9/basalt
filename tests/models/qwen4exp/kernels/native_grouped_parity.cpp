@@ -805,6 +805,7 @@ int main(int argc, char** argv) {
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
+    for (const int t : {1, 8, 36, 48}) check(40, 40, 2048, 512, s, rng, t);   // kA3b NVFP4 streaming TMA+MMA & v1 parity
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
     check(21, 23, 2560, 768, s, rng);

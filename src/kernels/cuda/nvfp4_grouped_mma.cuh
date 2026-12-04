@@ -264,7 +264,7 @@ __device__ __forceinline__ void mx_tile_mma(const uint8_t* wra, const uint8_t* w
 }
 
 // A call's groups at most (the stage's prefix of their chunks sits in shared memory)
-constexpr int kNvMaxGroups = 256;
+constexpr int kNvMaxGroups = 640;
 
 // TY: 40 NVFP4 or 46 MXFP8. GU: gate/up (K = n_embd 2304, rows 2 n_ff, entries' tokens `ent`, out0 gate and out1 up [entry][n_ff]); else down (K =
 // n_ff 1152, rows n_embd, entries' destinations `ent`, out0 [dest][n_embd]). DEP: a programmatic dependent, its weights
@@ -291,20 +291,26 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     const int ng = *n_groups;
     const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / kNvSubRows;
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    {   // the exclusive prefix of the groups' items, one group a thread
-        int v = tid < ng ? (grp_start[tid + 1] - grp_start[tid] + C - 1) / C * nx : 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, v, o);
-            if (lane >= o) v += u;
-        }
-        if (lane == 31) s_wsum[wp] = v;
-        __syncthreads();
-        int before = 0;
-        for (int w = 0; w < wp; ++w) before += s_wsum[w];
-        if (tid < ng) s_pre[tid + 1] = before + v;
+    {   // the exclusive prefix of the groups' items, chunked at 256 threads per pass
         if (tid == 0) s_pre[0] = 0;
-        __syncthreads();
+        int carry = 0;
+        for (int base = 0; base < ng; base += 256) {
+            const int gi = base + tid;
+            int v = gi < ng ? (grp_start[gi + 1] - grp_start[gi] + C - 1) / C * nx : 0;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, v, o);
+                if (lane >= o) v += u;
+            }
+            if (lane == 31) s_wsum[wp] = v;
+            __syncthreads();
+            int before = carry;
+            for (int w = 0; w < wp; ++w) before += s_wsum[w];
+            if (gi < ng) s_pre[gi + 1] = before + v;
+            for (int w = 0; w < 8; ++w) carry += s_wsum[w];
+            __syncthreads();
+        }
+        if (ng == 0) __syncthreads();
     }
     const int total = s_pre[ng];
     const int per = (total + blocks - 1) / blocks;
@@ -348,7 +354,7 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     }
     if (i0 >= i1) return;
     __syncthreads();   // the barriers' init seen
-    constexpr bool kInt8 = TY == 40 && GU;   // NVFP4 gate/up: v1's exact sub-block dots
+    constexpr bool kInt8 = TY == 40 && (GU || K == 512);   // NVFP4 gate/up and kA3b down: v1's exact sub-block dots
     std::conditional_t<kInt8, NvCols<K, CT>, MxCols<K, CT>> x;
     int held_e = -1, gi = 0;
     for (int i = i0, k = 0; i < i1; ++i, ++k) {
