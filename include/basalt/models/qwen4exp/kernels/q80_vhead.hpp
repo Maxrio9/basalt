@@ -18,11 +18,17 @@
 
 namespace basalt::kernels {
 
+/// The widths a Q8_0 head is held in bit planes at: 2560, and 2048 (Qwen4-35B-A3B's 64-block rows) once q80p_set_2048 has
+/// turned it on.  Every reader of the head asks this, so the planes, the two-stage screen and the head split agree.
 bool q80p_supported(int n_in, int ncols);
-/// Rows [0, n) of a Q8_0 head (2720 bytes each) rewritten as planes, in place.
-void q80p_pack(void* rows, int64_t n, void* stream);
+/// --exp q80p_2048=1: a 2048-wide Q8_0 head in bit planes (the 4+4 screen with the draft-seeded exact threshold).  Off by
+/// default (native_mmvq), and kept off beside the MTP draft head and the BF16 DFlash 2 drafter, which read Q8_0 rows.
+void q80p_set_2048(bool on);
+bool q80p_2048();
+/// Rows [0, n) of a Q8_0 head (n_in / 32 * 34 bytes each) rewritten as planes, in place.
+void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Planes back to Q8_0 rows, in place.
-void q80p_unpack(void* rows, int64_t n, void* stream);
+void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
@@ -38,7 +44,7 @@ void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1
 size_t q80p_vhead_scratch_bytes();
 void q80p_vhead(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const int* k,
                 void* scratch, void* stream, int n_screen = -1, unsigned* link_pub = nullptr,
-                const unsigned* link_sub = nullptr);
+                const unsigned* link_sub = nullptr, const int32_t* seed_tok = nullptr, int n_seed = 0);
 /// The widest exact list the two-stage head keeps.
 constexpr int kQ80pKeepMax = 64;
 

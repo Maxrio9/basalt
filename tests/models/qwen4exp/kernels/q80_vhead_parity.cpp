@@ -73,6 +73,117 @@ std::vector<int> top_ids(const float* y, int rows, int n) {
     return id;
 }
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
+
+int check_ka3b_2048(int rows, cudaStream_t s, void* scratch, std::mt19937_64& rng) {
+    constexpr int kN = 2048, kB = 64, kCols = 8;
+    basalt::kernels::q80p_set_2048(true);   // the engine's --exp q80p_2048=1
+    const size_t rb = (size_t) kB * kBlk;
+    const int n_rows = std::min(rows, 8192);
+    int fail = 0;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const float sw = 0.02f;
+    std::vector<uint8_t> hw((size_t) n_rows * rb);
+    std::vector<float> xs((size_t) kCols * kN);
+    for (float& v : xs) v = nd(rng);
+    std::vector<int> pick((size_t) n_rows, -1), top_seed((size_t) kCols, 0);
+    std::uniform_int_distribution<int> ur(0, n_rows - 1);
+    for (int c = 0; c < kCols; ++c) {
+        for (int i = 0; i < 64 && i < n_rows / (2 * kCols); ++i) {
+            int r;
+            do r = ur(rng); while (pick[(size_t) r] >= 0);
+            pick[(size_t) r] = c * 64 + i;
+            if (i == 0) top_seed[(size_t) c] = r;
+        }
+    }
+    std::vector<double> xn(kCols, 0.0);
+    for (int c = 0; c < kCols; ++c) {
+        for (int l = 0; l < kN; ++l) xn[(size_t) c] += (double) xs[(size_t) c * kN + l] * xs[(size_t) c * kN + l];
+        xn[(size_t) c] = std::sqrt(xn[(size_t) c]);
+    }
+    std::vector<float> wr(kN);
+    for (int r = 0; r < n_rows; ++r) {
+        for (int l = 0; l < kN; ++l) wr[(size_t) l] = sw * nd(rng);
+        if (pick[(size_t) r] >= 0) {
+            const int c = pick[(size_t) r] / 64, i = pick[(size_t) r] % 64;
+            const double beta = (20.0 - 0.25 * i) * sw / xn[(size_t) c];
+            for (int l = 0; l < kN; ++l) wr[(size_t) l] += (float) (beta * xs[(size_t) c * kN + l]);
+        }
+        for (int b = 0; b < kB; ++b) {
+            float amax = 0.0f;
+            for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(wr[(size_t) b * 32 + l]));
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            const __half dh = __float2half(d);
+            std::memcpy(&hw[(size_t) r * rb + (size_t) b * kBlk], &dh, 2);
+            for (int l = 0; l < 32; ++l)
+                hw[(size_t) r * rb + (size_t) b * kBlk + 2 + l] = (uint8_t) (int8_t) std::lround(wr[(size_t) b * 32 + l] * id);
+        }
+    }
+    void *w8 = nullptr, *wp = nullptr, *rt = nullptr, *xq = nullptr;
+    float *xf = nullptr, *y0 = nullptr, *y1 = nullptr;
+    int32_t *kd = nullptr, *seed_d = nullptr;
+    const size_t xb = k::native_q8_1_bytes(kN, kCols);
+    ck(cudaMalloc(&w8, hw.size()), "2048 w8"); ck(cudaMalloc(&wp, hw.size()), "2048 wp");
+    ck(cudaMalloc(&rt, hw.size()), "2048 rt"); ck(cudaMalloc(&xq, xb), "2048 xq");
+    ck(cudaMalloc((void**) &xf, xs.size() * 4), "2048 xf");
+    ck(cudaMalloc((void**) &y0, (size_t) kCols * n_rows * 4), "2048 y0");
+    ck(cudaMalloc((void**) &y1, (size_t) kCols * n_rows * 4), "2048 y1");
+    ck(cudaMalloc((void**) &kd, sizeof(int32_t)), "2048 kd");
+    ck(cudaMalloc((void**) &seed_d, (size_t) kCols * sizeof(int32_t)), "2048 seed");
+    ck(cudaMemcpy(w8, hw.data(), hw.size(), cudaMemcpyHostToDevice), "2048 w8 up");
+    ck(cudaMemcpy(wp, hw.data(), hw.size(), cudaMemcpyHostToDevice), "2048 wp up");
+    ck(cudaMemcpy(xf, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice), "2048 xf up");
+    k::native_quantize_q8_1(xf, xq, kN, kCols, s);
+    k::q80p_pack(wp, n_rows, s, kN);
+    ck(cudaMemcpyAsync(rt, wp, hw.size(), cudaMemcpyDeviceToDevice, s), "2048 rt copy");
+    k::q80p_unpack(rt, n_rows, s, kN);
+    std::vector<uint8_t> back(hw.size());
+    ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "2048 rt down");
+    ck(cudaStreamSynchronize(s), "2048 rt sync");
+    const bool rt_ok = back == hw;
+    std::printf("2048 4+4 planes: pack + unpack %s\n", rt_ok ? "bitwise Q8_0" : "DIFFERS");
+    if (!rt_ok) fail = 1;
+
+    k::native_mmvq(8, w8, xq, y0, kN, n_rows, kCols, s);
+    k::q80p_mmvq(wp, xq, y1, kN, n_rows, kCols, s);
+    std::vector<float> ref((size_t) kCols * n_rows), got((size_t) kCols * n_rows);
+    ck(cudaMemcpyAsync(ref.data(), y0, ref.size() * 4, cudaMemcpyDeviceToHost, s), "2048 ref");
+    ck(cudaMemcpyAsync(got.data(), y1, got.size() * 4, cudaMemcpyDeviceToHost, s), "2048 got");
+    ck(cudaStreamSynchronize(s), "2048 mmvq sync");
+    const bool mm_ok = ref == got;
+    std::printf("2048 4+4 q80p_mmvq ncols %d: vs native_mmvq %s\n", kCols, mm_ok ? "bitwise" : "DIFFERS");
+    if (!mm_ok) fail = 1;
+
+    std::vector<int32_t> hseed((size_t) kCols);
+    for (int c = 0; c < kCols; ++c) hseed[(size_t) c] = (c & 1) ? (n_rows - 1) : top_seed[(size_t) c];
+    ck(cudaMemcpyAsync(seed_d, hseed.data(), (size_t) kCols * sizeof(int32_t), cudaMemcpyHostToDevice, s), "2048 seed up");
+    for (const int K : {1, 20}) {
+        ck(cudaMemcpyAsync(kd, &K, sizeof(int32_t), cudaMemcpyHostToDevice, s), "2048 K");
+        k::q80p_vhead(wp, xq, y1, kN, n_rows, kCols, kd, scratch, s, -1, nullptr, nullptr, seed_d, kCols);
+        ck(cudaMemcpyAsync(got.data(), y1, got.size() * 4, cudaMemcpyDeviceToHost, s), "2048 vhead");
+        ck(cudaStreamSynchronize(s), "2048 vhead sync");
+        long top_bad = 0, below = 0, above_kth = 0;
+        for (int c = 0; c < kCols; ++c) {
+            const float* e = &ref[(size_t) c * n_rows];
+            const float* v = &got[(size_t) c * n_rows];
+            const std::vector<int> te = top_ids(e, n_rows, K), tv = top_ids(v, n_rows, K);
+            for (int i = 0; i < K; ++i)
+                top_bad += te[(size_t) i] != tv[(size_t) i] || !same_bits(e[te[(size_t) i]], v[tv[(size_t) i]]);
+            const float kth = e[te[(size_t) K - 1]];
+            for (int r = 0; r < n_rows; ++r) {
+                if (same_bits(e[r], v[r])) continue;
+                below += !(v[r] >= e[r]);
+                above_kth += !(v[r] < kth);
+            }
+        }
+        const bool ok = !top_bad && !below && !above_kth;
+        std::printf("2048 4+4+seed q80p_vhead K %2d ncols %d: %s (top_bad %ld below %ld above_kth %ld)\n",
+                    K, kCols, ok ? "ok" : "FAIL", top_bad, below, above_kth);
+        if (!ok) fail = 1;
+    }
+    cudaFree(w8); cudaFree(wp); cudaFree(rt); cudaFree(xq); cudaFree(xf); cudaFree(y0); cudaFree(y1);
+    cudaFree(kd); cudaFree(seed_d);
+    return fail;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -521,6 +632,7 @@ int main(int argc, char** argv) {
         cudaFreeHost(input);
         cudaFreeHost(list);
     }
+    fail |= check_ka3b_2048(rows, s, scratch, rng);
     std::printf("%s\n", fail ? "q80_vhead_parity: FAIL" : "q80_vhead_parity: OK");
     return fail;
 }

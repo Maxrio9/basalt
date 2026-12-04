@@ -130,7 +130,9 @@ bool Verifier::WindowRecorder::head() {
                 // split too every row is scored here on CUDA0
                 else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
-                               v_.head_keep_d_, v_.vhead_scratch_, cs);
+                               v_.head_keep_d_, v_.vhead_scratch_, cs, -1, nullptr, nullptr,
+                               (!v_.batch_rec_ && T > 1) ? v_.tok_ + 1 : nullptr,
+                               (!v_.batch_rec_ && T > 1) ? T - 1 : 0);
                 else if (v_.head_->planes())
                     q80p_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 else
