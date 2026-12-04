@@ -51,6 +51,8 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
         }
     }
     if (df2_on) {
+        if (df2_defer_pending_ && df2_defer_b_ == b) df2_defer_pending_ = false;
+        else if (!df2_commit_flush(e)) return false;
         const basalt::core::OnDevice on0(0);
         if (df2_stream_ != nullptr && cudaStreamSynchronize(df2_stream_) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s dflash2 stream: " +
@@ -58,6 +60,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             return false;
         }
         df2_tap_armed_ = false;
+        df2_tap_unsynced_ = false;
         if ((size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
     }
     return true;
@@ -347,12 +350,15 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     if (df2_on) {
+        if (r.pos == 0 && df2_defer_pending_ && df2_defer_b_ == b) df2_defer_pending_ = false;
+        else if (!df2_commit_flush(e)) return 1;
         const basalt::core::OnDevice on0(0);
         if (df2_stream_ != nullptr && cudaStreamSynchronize(df2_stream_) != cudaSuccess) {
             e = std::string("dflash2 stream sync before prompt: ") + cudaGetErrorString(cudaGetLastError());
             return 1;
         }
         df2_tap_armed_ = false;
+        df2_tap_unsynced_ = false;
         if (r.pos == 0 && (size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
     }
     if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {

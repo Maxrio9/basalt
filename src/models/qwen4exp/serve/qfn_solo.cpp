@@ -49,7 +49,24 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
+bool QfnEngine::df2_commit_flush(std::string& e) {
+    if (!df2_defer_pending_) return true;
+    df2_defer_pending_ = false;
+    if (!df2_on) return true;
+    if (!df2_hooks[(size_t) df2_defer_b_].commit_seq(ver.dflash_tap(), ver.dflash_tap_rows(), df2_defer_pos_,
+                                                     df2_defer_keep_, df2_stream_, e))
+        return false;
+    if (cudaEventRecord(df2_tap_done_, df2_stream_) != cudaSuccess) {
+        e = std::string("dflash2 tap event: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    df2_tap_armed_ = true;
+    df2_tap_unsynced_ = false;
+    return true;
+}
+
 void QfnEngine::solo_leave(std::string& e) {
+    (void) df2_commit_flush(e);
     if (solo_bound_ == nullptr) return;
     (void) ver.wait_commit(e);
     if (solo_bound_ != &ss) {
@@ -103,10 +120,19 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
         bias_bound_ = b;
     }
-    if (df2_on && df2_tap_armed_) {
-        if (cudaStreamWaitEvent(ver.stream(), df2_tap_done_, 0) != cudaSuccess)
-            return {Status::Error, std::string("dflash2 tap wait: ") + cudaGetErrorString(cudaGetLastError())};
-        df2_tap_armed_ = false;
+    if (df2_on) {
+        if (!df2_commit_flush(e)) return {Status::Error, e};
+        if (df2_tap_unsynced_) {
+            if (cudaEventRecord(df2_tap_done_, df2_stream_) != cudaSuccess)
+                return {Status::Error, std::string("dflash2 tap event: ") + cudaGetErrorString(cudaGetLastError())};
+            df2_tap_armed_ = true;
+            df2_tap_unsynced_ = false;
+        }
+        if (df2_tap_armed_) {
+            if (cudaStreamWaitEvent(ver.stream(), df2_tap_done_, 0) != cudaSuccess)
+                return {Status::Error, std::string("dflash2 tap wait: ") + cudaGetErrorString(cudaGetLastError())};
+            df2_tap_armed_ = false;
+        }
     }
     drive.d.layers = 0;
     drive.d.experts = 0;
@@ -134,12 +160,11 @@ Result QfnEngine::solo_kept(int keep) {
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     if (df2_on) {
-        const int b = std::max(0, solo_b_);
-        if (!df2_hooks[(size_t) b].commit_seq(ver.dflash_tap(), ver.dflash_tap_rows(), solo_pos_, keep, df2_stream_, e))
-            return {Status::Error, e};
-        if (cudaEventRecord(df2_tap_done_, df2_stream_) != cudaSuccess)
-            return {Status::Error, std::string("dflash2 tap event: ") + cudaGetErrorString(cudaGetLastError())};
-        df2_tap_armed_ = true;
+        if (!df2_commit_flush(e)) return {Status::Error, e};
+        df2_defer_b_ = std::max(0, solo_b_);
+        df2_defer_pos_ = solo_pos_;
+        df2_defer_keep_ = keep;
+        df2_defer_pending_ = true;
     }
     return {};
 }
@@ -153,7 +178,19 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
         if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
         const int b = std::max(0, solo_b_);
         const int want = (df2_solo_drafts_ > 0 && ver.all_resident()) ? (S - 1) : (n > 0 ? std::min(n, S - 1) : (S - 1));
-        const Result dr = df2_hooks[(size_t) b].draft_begin(anchor, pos, want, df2_stream_);
+        Result dr;
+        if (df2_defer_pending_ && df2_defer_b_ == b) {
+            df2_defer_pending_ = false;
+            dr = df2_hooks[(size_t) b].commit_and_draft_begin(ver.dflash_tap(), ver.dflash_tap_rows(), df2_defer_pos_,
+                                                              df2_defer_keep_, anchor, pos, want, df2_stream_);
+            if (dr.ok()) {
+                df2_tap_unsynced_ = true;
+                df2_tap_armed_ = false;
+            }
+        } else {
+            if (!df2_commit_flush(e)) return {Status::Error, e};
+            dr = df2_hooks[(size_t) b].draft_begin(anchor, pos, want, df2_stream_);
+        }
         std::string ce;
         if (!dr.ok()) {
             (void) ver.commit_flush(ce);
@@ -203,7 +240,14 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
 Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     if (df2_on) {
         const int b = std::max(0, solo_b_);
-        return df2_hooks[(size_t) b].draft_end(ids, conf, max_n, n, df2_stream_);
+        const bool will_sync = df2_hooks[(size_t) b].has_pending();
+        const Result dr = df2_hooks[(size_t) b].draft_end(ids, conf, max_n, n, df2_stream_);
+        if (dr.ok() && will_sync) {
+            // draft_end synchronized df2_stream_: the tap read in commit_and_draft_begin is already complete.
+            df2_tap_unsynced_ = false;
+            df2_tap_armed_ = false;
+        }
+        return dr;
     }
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);

@@ -714,6 +714,9 @@ bool Qwen4Dflash2Weights::ensure_shared_scratch(std::string& err) const {
 Qwen4Dflash2Hook::~Qwen4Dflash2Hook() {
     for (const auto& g : commit_graphs_)
         if (g.exec) cudaGraphExecDestroy(g.exec);
+    for (const auto& row : commit_draft_graphs_)
+        for (const auto& g : row)
+            if (g.exec) cudaGraphExecDestroy(g.exec);
     for (cudaGraphExec_t g : g_draft_)
         if (g) cudaGraphExecDestroy(g);
     for (void* p : allocs_) cudaFree(p);
@@ -1052,6 +1055,105 @@ void Qwen4Dflash2Hook::draft_body(int64_t pos, int n, void* stream) {
         }
         stage(k, n, stream);
     }
+}
+
+basalt::model::Result Qwen4Dflash2Hook::commit_and_draft_begin(const float* tap, int tap_rows, int64_t commit_pos0,
+                                                               int commit_rows, int32_t anchor, int64_t draft_pos,
+                                                               int n_draft, void* stream) {
+    if (!w_) return {basalt::model::Status::NotImplemented, "qwen4exp: no dflash2 drafter"};
+    pending_ = 0;
+    batch_owner_ = nullptr;
+    batch_slot_ = -1;
+    const int n = std::min(n_draft, kQ4Df2Drafts);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (!stream) graphs_ = false;
+    static const bool full_graph = basalt::core::exp_flag("df2_full_graph", 1.0) != 0.0;
+    static const bool fuse_cd = basalt::core::exp_flag("df2_fuse_commit_draft", 1.0) != 0.0;
+    if (fuse_cd && graphs_ && st && full_graph && commit_rows >= 1 && commit_rows <= kQ4Df2Block && n >= 1) {
+        // Compute post-commit ring bounds to validate draft_pos and populate meta_h_[2] before single-graph launch.
+        const int64_t cap = cache_[0].cap;
+        const int64_t end = commit_pos0 + commit_rows;
+        const int64_t start = commit_rows > cap ? end - cap : commit_pos0;
+        const int64_t new_lo = (commit_pos0 == 0 || start > hi_ || end < lo_)
+                                   ? start
+                                   : std::max(std::min(lo_, start), end - cap);
+        const int64_t new_hi = end;
+        if (draft_pos >= 1 && draft_pos - 1 < new_hi && draft_pos - 1 >= new_lo) {
+            for (int t = 0; t < commit_rows; ++t) pos_h_[t] = (int32_t) (commit_pos0 + t);
+            meta_h_[0] = anchor;
+            meta_h_[1] = (int32_t) draft_pos;
+            meta_h_[2] = (int32_t) new_lo;
+            const Dflash2Geo& d = w_->geo_;
+            const auto& s = w_->shared_scr_;
+            const auto mat = [](const void* p, int64_t r, const float* scale, float* y, int64_t ld_y) {
+                return wg::Matrix{(const uint8_t*) p, r, scale, y, ld_y};
+            };
+            try {
+                auto& g = commit_draft_graphs_[commit_rows][n];
+                if (g.exec && (g.tap != tap || g.tap_rows != tap_rows)) {
+                    cudaGraphExecDestroy(g.exec);
+                    g.exec = nullptr;
+                }
+                if (!g.exec) {
+                    const int64_t saved_lo = lo_, saved_hi = hi_;
+                    lo_ = new_lo;
+                    hi_ = new_hi;
+                    const auto enqueue = [&] {
+                        {
+                            bk::PdlScope pdl(true);
+                            cudaMemcpyAsync(pos_d_, pos_h_, (size_t) commit_rows * 4, cudaMemcpyHostToDevice, st);
+                            q4df2_pack_tap_bf16(tap, (int64_t) tap_rows * kE, nullptr, commit_rows, s.tap_bf16, st);
+                            wg::Call fc;
+                            fc.fmt = wg::Format::Bf16;
+                            fc.K = kQ4Df2Targets * kE;
+                            fc.m[0] = mat(w_->fc_, kE, nullptr, s.c_raw, kE);
+                            wg::gemm(fc, s.tap_bf16, commit_rows, s.ws, st);
+                            wg::norm_pack(s.c_raw, w_->hidden_norm_, d.rms_eps, kE, commit_rows, s.act_a, nullptr, st);
+                            for (int l = 0; l < d.n_layers; ++l) {
+                                const Qwen4Dflash2Layer& L = w_->layer_[(size_t) l];
+                                const Cache& c = cache_[(size_t) l];
+                                wg::Call kv;
+                                kv.fmt = wg::Format::Nvfp4;
+                                kv.K = kE;
+                                kv.n = 2;
+                                kv.m[0] = mat(L.wk, kQ4Df2KV, L.fp4_scale + 1, s.kb, kQ4Df2KV);
+                                kv.m[1] = mat(L.wv, kQ4Df2KV, L.fp4_scale + 2, s.vb, kQ4Df2KV);
+                                wg::gemm(kv, s.act_a, commit_rows, s.ws, st);
+                                Q4Df2CommitSegs segs;
+                                segs.k[0] = c.k;
+                                segs.v[0] = c.v;
+                                q4df2_kv_commit_batch(s.kb, s.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d_, nullptr,
+                                                      commit_rows, segs, c.cap, st);
+                            }
+                        }
+                        draft_body(draft_pos, n, stream);
+                    };
+                    graphs_ = capture_draft_graph(g.exec, st, enqueue);
+                    lo_ = saved_lo;
+                    hi_ = saved_hi;
+                    if (graphs_) {
+                        g.tap = tap;
+                        g.tap_rows = tap_rows;
+                    }
+                }
+                if (g.exec) {
+                    const cudaError_t launch = cudaGraphLaunch(g.exec, st);
+                    if (launch != cudaSuccess)
+                        return {basalt::model::Status::Error,
+                                std::string("qwen4exp: dflash2 commit+draft graph: ") + cudaGetErrorString(launch)};
+                    note(commit_pos0, commit_rows);
+                    pending_ = n;
+                    return {};
+                }
+            } catch (const std::exception& e) {
+                return {basalt::model::Status::Error, std::string("qwen4exp: dflash2 commit+draft: ") + e.what()};
+            }
+        }
+    }
+    std::string cerr;
+    if (!commit_seq(tap, tap_rows, commit_pos0, commit_rows, stream, cerr))
+        return {basalt::model::Status::Error, cerr};
+    return draft_begin(anchor, draft_pos, n_draft, stream);
 }
 
 basalt::model::Result Qwen4Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream) {

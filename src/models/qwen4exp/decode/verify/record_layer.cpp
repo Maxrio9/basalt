@@ -169,9 +169,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const int tap_slot = v_.dflash_tap_ != nullptr ? v_.dflash_tap_slot(l) : -1;
     float* const tap_dst = tap_slot >= 0 ? (v_.dflash_tap_ + (size_t) tap_slot * v_.max_t_ * N) : nullptr;
     {
-        // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
-        // tail's combine kernel (PDL2)
-        const bool after_kernel = pdl && dm && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
+        // the read's first kernel follows a combine, copy or wait: a plain launch, except after a combine kernel
+        // that triggers PDL2 (device-planned tail or all-resident vectorized combine)
+        const bool after_kernel =
+            pdl && (dm || (v_.ar_on() && !cvec().covers(l - 1))) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
@@ -257,10 +258,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
             note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
-    // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
-    // its three projections (gate and up side by side), and post's combine applies the gate
+    // the read's router items also dot the shared expert's gate input and write both q8_1 row images (routed experts
+    // and shared expert) in the all-resident path too, eliminating standalone quantize_q8_1, native_quantize_q8_1,
+    // bf16 scalar-gate GEMV, and sigmoid_scale_rows launches across every layer while running gate/up in parallel
+    const auto& exp_lay = basalt::kernels::cpu::expert_layout();
+    const bool ar_q8 = !dm && dec_hc && router_hc && hc_fused_q8_rows_ok() &&
+                       exp_lay.native && (size_t) l < exp_lay.fmt.size() &&
+                       exp_lay.fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    sh_read = (glue_on || (!dm && dec_hc && router_hc && hc_fused_q8_rows_ok() && K <= 15)) &&
+              w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
@@ -273,11 +280,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.xq = v_.nat_xq_;
                     h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);
                     h.next_early = true;
+                } else if (ar_q8) {
+                    h.xq = v_.nat_xq_;
                 }
                 if (sh_read) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
                     h.gate_sh = v_.sh_g_;
-                    h.xq_sh = v_.sh_xq_;
+                    h.xq_sh = sh_fork ? v_.sh_xq_ : v_.xq_;
                 }
                 routed = true;
             }
@@ -412,8 +421,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
-                                         v_.ev_sh2_);
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream,
+                                         sh_fork ? v_.sh_hi2_ : nullptr, sh_fork ? v_.ev_sh2_ : nullptr);
             else
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
@@ -424,7 +433,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }
-    if (dm) {}   // the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call reads mixed_, which stays live until post
+    if (dm || ar_q8) {}   // the route kernel or fused hc read already wrote nat_xq_ (q8_1 rows)
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

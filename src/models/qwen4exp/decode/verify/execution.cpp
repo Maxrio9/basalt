@@ -22,15 +22,135 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
 using namespace verify_detail;
 
+struct Verifier::PleStageWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread th;
+    bool has_job = false;
+    bool stop = false;
+    basalt::kernels::PleTable* table = nullptr;
+    uint32_t rows[basalt::kernels::kVerifyMaxT * basalt::kernels::PLE_N_HEADS] = {};
+    size_t n_tokens = 0;
+    float* mapped = nullptr;
+    Verifier* owner = nullptr;
+    bool ok = true;
+    std::string err;
+    double ms = 0.0;
+
+    PleStageWorker() {
+        th = std::thread([this] {
+            for (;;) {
+                basalt::kernels::PleTable* tbl = nullptr;
+                size_t nt = 0;
+                float* dst = nullptr;
+                Verifier* own = nullptr;
+                uint32_t local_rows[basalt::kernels::kVerifyMaxT * basalt::kernels::PLE_N_HEADS];
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this] { return has_job || stop; });
+                    if (stop && !has_job) return;
+                    tbl = table;
+                    nt = n_tokens;
+                    dst = mapped;
+                    own = owner;
+                    std::memcpy(local_rows, rows, nt * basalt::kernels::PLE_N_HEADS * sizeof(uint32_t));
+                }
+                std::string local_err;
+                const Clock::time_point t0 = Clock::now();
+                const bool local_ok = tbl->stage_verify_rows(local_rows, nt, dst, local_err);
+                const double local_ms = ms_since(t0);
+                // Always release the GPU PLE gate (even on I/O error) so the launched graph never hangs.
+                own->ar_handoff();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ok = local_ok;
+                    err = std::move(local_err);
+                    ms = local_ms;
+                    has_job = false;
+                }
+                cv.notify_one();
+            }
+        });
+    }
+
+    ~PleStageWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        if (th.joinable()) th.join();
+    }
+};
+
+void Verifier::ple_worker_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t n_tokens) {
+    if (ple_worker_ == nullptr) ple_worker_ = new PleStageWorker();
+    PleStageWorker& w = *ple_worker_;
+    {
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv.wait(lk, [&] { return !w.has_job; });
+        w.table = table;
+        w.n_tokens = n_tokens;
+        std::memcpy(w.rows, rows, n_tokens * basalt::kernels::PLE_N_HEADS * sizeof(uint32_t));
+        w.mapped = h_ple_;
+        w.owner = this;
+        w.ok = true;
+        w.err.clear();
+        w.ms = 0.0;
+        w.has_job = true;
+    }
+    w.cv.notify_one();
+}
+
+bool Verifier::ple_worker_wait(std::string& err) {
+    if (!fl_.ple_async) return true;
+    fl_.ple_async = false;
+    if (ple_worker_ == nullptr) return true;
+    PleStageWorker& w = *ple_worker_;
+    bool ok = true;
+    double elapsed = 0.0;
+    std::string local_err;
+    {
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv.wait(lk, [&] { return !w.has_job; });
+        ok = w.ok;
+        elapsed = w.ms;
+        if (!ok) local_err = w.err;
+    }
+    ms_host += elapsed;
+    if (!ok) {
+        err = std::move(local_err);
+        return false;
+    }
+    return true;
+}
+
+void Verifier::ple_worker_destroy() {
+    if (ple_worker_ != nullptr) {
+        std::string ignored;
+        (void) ple_worker_wait(ignored);
+        delete ple_worker_;
+        ple_worker_ = nullptr;
+    }
+}
+
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace basalt::kernels;
+    if (fl_.ple_async) {
+        std::string ignored;
+        (void) ple_worker_wait(ignored);
+    }
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -160,10 +280,23 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    // In all-resident mode, overlap PLE NVMe/RAM collection + dequantization with cudaGraphLaunch CPU latency and
+    // Layer 0 execution on the GPU instead of waiting until after cudaGraphLaunch returns.
+    fl_.ple_async = false;
+    if (ar_on()) {
+        if (do_ple) {
+            ple_worker_start(ss.ple.table, ple_rows, (size_t) T);
+            fl_.ple_async = true;
+        } else {
+            ar_handoff();
+        }
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
+        std::string ignored_ple;
+        (void) ple_worker_wait(ignored_ple);
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
@@ -185,6 +318,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
+            std::string ignored_ple;
+            (void) ple_worker_wait(ignored_ple);
             release_gpu_waits(5000);
             (void) peer_released();
             return false;
@@ -205,16 +340,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->stage_verify_rows(ple_rows, (size_t) T, h_ple_, err)) {
-                release_gpu_waits(5000);
-                (void) peer_released();
-                return false;
-            }
-            ms_host += ms_since(tp);
-        }
-        ar_handoff();
+        // PLE staging and ar_handoff() were already launched right before cudaGraphLaunch.
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
@@ -396,8 +522,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
+    std::string ple_err;
+    const bool ple_ok = ple_worker_wait(ple_err);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!ple_ok) { err = std::move(ple_err); return false; }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;

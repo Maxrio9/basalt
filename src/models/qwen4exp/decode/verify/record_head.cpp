@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -45,6 +46,9 @@ bool Verifier::WindowRecorder::head() {
                 a.mixed = v_.head_mixed_ + t * N;
             }
             if (dec_hc) {
+                const bool after_kernel =
+                    pdl && (dm || v_.ar_on()) && !cvec().covers(g.n_layers - 1);
+                PdlScope ps(pdl, !after_kernel);
                 HcFusedArgs h;
                 h.n_embd = (int) N;
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;

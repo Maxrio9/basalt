@@ -496,6 +496,12 @@ private:
     cudaStream_t df2_stream_{};
     cudaEvent_t df2_tap_done_{};
     bool df2_tap_armed_{};
+    bool df2_tap_unsynced_{};
+    bool df2_defer_pending_{};
+    int df2_defer_b_{};
+    int64_t df2_defer_pos_{};
+    int df2_defer_keep_{};
+    bool df2_commit_flush(std::string& e);
     std::vector<Qwen4Dflash2Hook> df2_hooks{};
     Qwen4Dflash2Batch df2_batch{};
     int df2_fixed_win_{};

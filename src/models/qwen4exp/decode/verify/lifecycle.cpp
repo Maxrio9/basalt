@@ -35,6 +35,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 Verifier::~Verifier() {
+    ple_worker_destroy();
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     for (auto& slot : g_live) {
@@ -341,7 +342,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_ >= 0 ? device_ : 0);
         fin_blocks_ = sms;
-        mid_max_t_ = sms < 160 ? basalt::kernels::kMidChainMaxT : 4;
+        const int mid_def = (sms < 160 || g.n_embd == 2048) ? basalt::kernels::kMidChainMaxT : 4;
+        mid_max_t_ = std::clamp((int) exp_flag("mid_max_t", (double) mid_def), 0, basalt::kernels::kMidChainMaxT);
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithPriority(&lz_s_, cudaStreamNonBlocking, cs_prio) != cudaSuccess ||

@@ -137,8 +137,11 @@ public:
     bool commit_seq(const float* tap, int tap_rows, int64_t pos0, int rows, void* stream, std::string& err);
     bool commit_bf16_prompt(const uint16_t* tap_bf16, int64_t pos0, int rows, void* stream, std::string& err);
 
+    basalt::model::Result commit_and_draft_begin(const float* tap, int tap_rows, int64_t commit_pos0, int commit_rows,
+                                                 int32_t anchor, int64_t draft_pos, int n_draft, void* stream);
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
     basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
+    bool has_pending() const { return pending_ > 0; }
 
     static constexpr size_t kRunHeadBytes = 2 * sizeof(int64_t);
     size_t running_bytes() const;
@@ -170,6 +173,7 @@ private:
         int tap_rows = 0;
     };
     CommitGraph commit_graphs_[kQ4Df2Block + 1] = {};
+    CommitGraph commit_draft_graphs_[kQ4Df2Block + 1][kQ4Df2Block] = {};
     bool graphs_ = true;
 
     int64_t lo_ = 0, hi_ = 0;

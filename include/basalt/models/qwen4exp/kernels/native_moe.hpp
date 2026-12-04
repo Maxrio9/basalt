@@ -11,6 +11,9 @@ namespace basalt::kernels {
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream);
 /// n_tok rows (parts [n,k,N], weights [n,k], shared/output [n,N]) in one launch, each as the single call.
+/// Optional sh_gate[n_tok] multiplies shared in place with an unfused IEEE mul.rn.f32; pdl_next triggers programmatic
+/// dependent launch for the following hyper-connection read.
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream);
+                              int64_t n_embd, int64_t k, int n_tok, void* stream,
+                              const float* sh_gate = nullptr, bool pdl_next = false);
 }

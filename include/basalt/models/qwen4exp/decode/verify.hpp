@@ -464,13 +464,18 @@ private:
     bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out
     void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
     bool ar_plan_intact(std::string& err);  // after a zero-doorbell window: false when its plan met an expert out of VRAM
+    struct PleStageWorker;
+    PleStageWorker* ple_worker_ = nullptr;  // persistent helper overlapping ar_on() PLE staging with cudaGraphLaunch
+    void ple_worker_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t n_tokens);
+    bool ple_worker_wait(std::string& err);
+    void ple_worker_destroy();
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
     /// one, -1 = an error.
     int serve_poll(PoolMultiFn pool, void* user, std::string& err);
     struct WindowFlight {
         int T = 0;
         int64_t pos0 = 0;
-        bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
+        bool do_ple = false, ple_early = false, ple_async = false, sampled = false, biased = false, early_sample = false, probe = false;
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
