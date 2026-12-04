@@ -1,6 +1,10 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/load_progress.hpp"
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -274,6 +278,17 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+#if !defined(_WIN32)
+    // Decode touches random routed expert blobs across the mapping; disable sequential VM readahead past
+    // each blob so Linux/ZFS does not prefetch unrouted neighbors and thrash the page cache.
+    if (base_ != nullptr && mapped_bytes_ > 0) {
+        const long ps = sysconf(_SC_PAGE_SIZE);
+        const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096;
+        const uintptr_t lo = (uintptr_t) base_ & ~(pg - 1);
+        const uintptr_t hi = (uintptr_t) base_ + mapped_bytes_;
+        (void) madvise((void*) lo, (size_t) (hi - lo), MADV_RANDOM);
+    }
+#endif
     return true;
 }
 
@@ -1384,6 +1399,14 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
+#if !defined(_WIN32)
+    // On Linux, madvise(MADV_WILLNEED) forces unconditional page-cache/filesystem readahead (e.g. ZFS
+    // zpl_readahead) even for ARC-resident pages and lags behind the multi-threaded CPU expert pool on wide
+    // batches, causing massive prefetch read amplification and multi-second I/O queue stalls. The pool workers
+    // already drive parallel demand faults directly.
+    (void) layer; (void) ids; (void) n;
+    return;
+#else
     if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
@@ -1393,6 +1416,7 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
         for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
     }
     w.cv.notify_one();
+#endif
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
