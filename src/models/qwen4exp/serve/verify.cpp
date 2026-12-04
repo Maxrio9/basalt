@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -164,6 +165,11 @@ int QfnEngine::init_verify() {
         if (xpe->valid()) ver.add_peer(xpe.get());
     // The predictor and staged PCIe copies are optional. A parity run serves misses directly.
     if (!o.deterministic_parity) ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    // Pinned A3B tiers keep the same expert arithmetic across batch widths and link speeds.
+    const bool pinned_a3b = shape_index() == kA3bShape && !multi_gpu && !peer.valid() && xpeers.empty() &&
+                            o.expert_cache > 0 && o.adapt_swaps == 0 && !o.diag_fixed_experts;
+    drive.d.pcie_num = pinned_a3b ? 0 : pcie_num_of(o.pcie_frac);
+    if (pinned_a3b) ver.set_staged_link(0);
     if (df2_on) ver.set_dflash_taps(df2_w.tap_layers());
     int ver_max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
     if (df2_on && o.batch > 0) {   // --exp df2_max_t: the NVFP4 DFlash 2 engine's batched windows (default 40 rows)

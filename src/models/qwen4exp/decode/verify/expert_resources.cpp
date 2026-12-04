@@ -245,7 +245,8 @@ bool Verifier::dm_init(std::string& err) {
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
     bool stage = !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
+                 link_gbps_ > 0 && warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) &&
+                 lay.fmt[0].bytes % 16 == 0;
     for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
     const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
     const int stage_slots =
