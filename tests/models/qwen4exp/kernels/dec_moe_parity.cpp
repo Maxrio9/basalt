@@ -31,6 +31,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -594,7 +595,7 @@ int main(int argc, char** argv) {
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
     ck(cudaGetDeviceCount(&ndev), "device count");
-    const bool two = ndev >= 2;
+    const bool two = !a3b && ndev >= 2;
     std::printf("dec_moe_parity: %d device(s)%s\n", ndev, two ? " (window test on device 1)" : "");
     // the layers' formats; by default the first layer of each pair
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});
@@ -898,12 +899,51 @@ int main(int argc, char** argv) {
             float* d_parts2 = d_hit + 0;   // reuse: hit rows go to d_hit, parts2 is a second buffer below
             float* d_p2 = dmal<float>((size_t) K::kDmCap * H);
             ck(cudaMemsetAsync(d_hit, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-            K::native_expert_grouped(L, d_plan->ptr, d_plan->start, d_plan->counts, d_plan->dst, d_plan->tok, n, n,
-                                     d_xq2, dv[0].scr, d_parts2, s0);
-            K::copy_rows_from_mapped(d_p2, h_ymiss, n, H, d_plan->dst, d_plan->counts + 1, s0);
-            K::moe_hit_add(d_p2, d_parts2, d_plan->dst, d_plan->counts + 1, n, H, s0);
+            Groups host_groups;
+            int32_t* d_host_hits = nullptr;
+            const int32_t* hit_dst = d_plan->dst;
+            const int32_t* hit_count = d_plan->counts + 1;
+            if (a3b) {
+                // Pack the resident experts from the input IDs, with the host planner's eight-entry groups.
+                std::vector<std::vector<int>> entries(NE);
+                for (int i = 0; i < n; ++i)
+                    if (kind[i] == 0) entries[ids[i]].push_back(i);
+                for (int i = 0; i < n; ++i) {
+                    const int expert = ids[i];
+                    const auto& group = entries[expert];
+                    if (group.empty() || group.front() != i) continue;
+                    for (size_t j = 0; j < group.size(); ++j) {
+                        if (j % K::kGroupMaxEntries == 0) {
+                            host_groups.ptr.push_back((unsigned long long) (dv[0].blob + (size_t) res0[expert] * L.bytes));
+                            host_groups.start.push_back((int) host_groups.dst.size());
+                        }
+                        host_groups.dst.push_back(group[j]);
+                        host_groups.tok.push_back(group[j] / KK);
+                    }
+                }
+                const int hits = (int) host_groups.dst.size();
+                host_groups.start.push_back(hits);
+                host_groups.upload();
+                d_host_hits = dmal<int32_t>(1);
+                ck(cudaMemcpy(d_host_hits, &hits, sizeof(hits), cudaMemcpyHostToDevice), "host hit count");
+                hit_dst = host_groups.d_dst;
+                hit_count = d_host_hits;
+                K::native_expert_grouped(L, host_groups.d_ptr, host_groups.d_start, host_groups.d_n,
+                                         hit_dst, host_groups.d_tok, n, n, dv[0].xq, dv[0].scr, d_parts2, s0);
+            } else {
+                K::native_expert_grouped(L, d_plan->ptr, d_plan->start, d_plan->counts, hit_dst, d_plan->tok, n, n,
+                                         d_xq2, dv[0].scr, d_parts2, s0);
+            }
+            K::copy_rows_from_mapped(d_p2, h_ymiss, n, H, hit_dst, hit_count, s0);
+            K::moe_hit_add(d_p2, d_parts2, hit_dst, hit_count, n, H, s0);
             K::native_moe_combine_multi(d_p2, d_w, d_sh, d_bo2, H, KK, T, s0);
             ck(cudaStreamSynchronize(s0), "tail");
+            if (a3b) {
+                for (void* p : {static_cast<void*>(host_groups.d_ptr), static_cast<void*>(host_groups.d_start),
+                                static_cast<void*>(host_groups.d_n), static_cast<void*>(host_groups.d_dst),
+                                static_cast<void*>(host_groups.d_tok), static_cast<void*>(d_host_hits)})
+                    ck(cudaFree(p), "free host group");
+            }
             const auto a = down(d_bo, (size_t) T * H), b = down(d_bo2, (size_t) T * H);
             size_t nd2 = 0;
             for (size_t i = 0; i < a.size(); ++i) nd2 += std::memcmp(&a[i], &b[i], 4) != 0;
