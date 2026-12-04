@@ -90,7 +90,8 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 /// int8 cache instead (its codes decoded to the fp16 the fp16 path reads; not NVFP4).
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0);
+                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0,
+                     bool causal = false);
 struct GqaWindowSeg {
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;
@@ -104,6 +105,7 @@ struct GqaWindowSeg {
     int64_t min_pos = 0;
     const int32_t* pos_dev = nullptr;   ///< optional device pos0 (hi = pos0 + T, base = 0) for captured graphs
     bool causal = false;                ///< row t sees positions below pos0 + t + 1 only (a causal drafter's block)
+    const int32_t* min_pos_dev = nullptr;   ///< optional device min_pos (with pos_dev: device-computed base) for captured graphs
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of

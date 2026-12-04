@@ -83,7 +83,12 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
-    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one)
+    std::string drafter;          ///< --drafter: mtp, dflash2 or dflash2-nvfp4 (empty: the block drafter when the pack has one)
+    /// --dflash2 <dir>: a HuggingFace SafeTensors directory (config.json + model.safetensors) for the NVFP4-planed,
+    /// graphed DFlash 2 engine (decode/dflash2_nvfp4.hpp); --drafter dflash2-nvfp4 runs the same engine on the pack's
+    /// own dflash2 section.  Either one is set instead of `mtp` and `dflash2`.
+    std::string dflash2_dir;
+    bool df2_nvfp4() const { return !dflash2_dir.empty() || drafter == "dflash2-nvfp4"; }
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.

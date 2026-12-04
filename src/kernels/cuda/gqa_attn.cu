@@ -46,6 +46,7 @@ struct Range {
     int causal = 1, base = 0, block = 0;
     const int32_t* pos_dev = nullptr;       // pos0 read from the device (a captured window)
     const uint32_t* tree_mask = nullptr;    // optional [T] ancestor bitmask for tree verify (bit j = node j visible)
+    const int32_t* min_pos_dev = nullptr;   // min_pos read from the device (a captured window)
 };
 
 __device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int64_t lo, int64_t hi, int64_t own) {
@@ -54,6 +55,11 @@ __device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int6
     return true;
 }
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
+__device__ __forceinline__ int64_t row_min_pos(const Range& r) { return r.min_pos_dev ? (int64_t) *r.min_pos_dev : r.min_pos; }
+__device__ __forceinline__ int64_t row_base(const Range& r) {
+    return (r.pos_dev && r.min_pos_dev && r.window > 0) ? max(row_min_pos(r), row_pos0(r) - r.window + 1) / CHUNK
+                                                        : (int64_t) r.base;
+}
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
     if (c < f.at) return false;
@@ -85,7 +91,7 @@ __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
     return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
 }
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
+    return r.window > 0 ? max(row_min_pos(r), row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
@@ -100,7 +106,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int k = seg_of(segs.row0, segs.n, row), t = row - segs.row0[k];
     const Range& r = segs.r[k];
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
-    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
+    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - row_base(r);   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
@@ -349,7 +355,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         for (int i = 0; i < 16; ++i) tile_hi[j] = max(tile_hi[j], rhi[16 * j + i]);
         hi_max = max(hi_max, tile_hi[j]);
     }
-    const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
+    const int64_t base = row_base(r);
+    const int64_t first_c0 = (base + blockIdx.x) * CHUNK;
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
@@ -369,14 +376,14 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 #pragma unroll
     for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
-        const int64_t c0 = (int64_t) (r.base + chunk) * CHUNK;
+        const int64_t c0 = (base + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
         if (staged) commit();
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
         if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
-            const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
+            const int64_t c02 = (base + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
                 staged = true;
@@ -1582,7 +1589,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos) {
+                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos, bool causal) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || pos0 < 0 || cap <= 0 || hi < pos0 + T || min_pos < 0 || min_pos > pos0 ||
         q8.fp4) {
@@ -1595,7 +1602,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.window = window;
     r.cap = cap;
     r.min_pos = min_pos;
-    r.causal = 0;
+    r.causal = causal ? 1 : 0;
     r.block = block ? 1 : 0;
     const int64_t lo = std::max<int64_t>(min_pos, pos0 - window + 1);
     r.base = (int) (lo / CHUNK);
@@ -1639,6 +1646,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.causal = g.causal ? 1 : 0;
         r.block = g.block && !g.causal ? 1 : 0;
         r.pos_dev = g.pos_dev;
+        r.min_pos_dev = g.min_pos_dev;
         const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);
         const int used = g.pos_dev ? n_chunks : (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;

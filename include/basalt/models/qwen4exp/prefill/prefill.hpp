@@ -173,6 +173,10 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
+    /// DFlash 2 prompt tap hook: called on `stream` at `half == 0` right after `up_mix` when `(tap_mask >> l) & 1`.
+    uint64_t tap_mask = 0;
+    std::function<void(int64_t layer, const uint16_t* mixed_bf, int64_t T, int64_t pos0, void* stream)> on_tap;
+
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
     /// with the GPU.  Not called under a layer split.

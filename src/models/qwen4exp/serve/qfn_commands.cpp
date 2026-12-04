@@ -141,6 +141,8 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (df2_tap_done_ != nullptr) { cudaEventDestroy(df2_tap_done_); df2_tap_done_ = nullptr; }
+        if (df2_stream_ != nullptr) { cudaStreamDestroy(df2_stream_); df2_stream_ = nullptr; }
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }

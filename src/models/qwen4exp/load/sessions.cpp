@@ -181,7 +181,7 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    const int64_t kv_floor = o.serve && !o.deterministic_parity && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -432,6 +432,32 @@ int sessions(Context& context) {
     const basalt::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    basalt::models::qwen4exp::Qwen4Dflash2Weights df2_w;
+    // the NVFP4 DFlash 2 engine: --dflash2 <dir> (an external HuggingFace directory) or --drafter dflash2-nvfp4 (the
+    // pack's own dflash2 section, read in place)
+    const bool df2_on = o.df2_nvfp4() && o.spec >= 2;
+    if (df2_on) {
+        if (multi_gpu) {
+            basalt::log::error("basalt generate", "--dflash2 / --drafter dflash2-nvfp4 runs on one GPU only (not with layer split)");
+            return 2;
+        }
+        if (!o.serve) {
+            basalt::log::error("basalt generate", "--dflash2 / --drafter dflash2-nvfp4 runs with `basalt serve`");
+            return 2;
+        }
+        bool df2_loaded = false;
+        if (!o.dflash2_dir.empty()) {
+            df2_loaded = df2_w.load(o.dflash2_dir, n_vocab, g.n_embd, g.n_layers, err);
+        } else {
+            basalt::core::Dflash2Config dc;
+            df2_loaded = basalt::core::Dflash2Config::from_meta(model_file.meta(), g, dc, err) &&
+                         df2_w.load_pack(srcs.dflash2, dc, n_vocab, g.n_embd, g.n_layers, err);
+        }
+        if (!df2_loaded) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     if (o.serve && o.grammar) {
@@ -471,6 +497,14 @@ int sessions(Context& context) {
             const basalt::core::OnDevice on(0);
             return native_head.finish(e);
         });
+        if (df2_on) {
+            context.after->push_back([&df2_w, &native_head](std::string& e) {
+                const basalt::core::OnDevice on(0);
+                const basalt::core::NativeEmbed* ne = basalt::core::native_embed();
+                if (!ne) { e = "qwen4exp dflash2: requires NativeEmbed"; return false; }
+                return df2_w.finish(native_head, *ne, nullptr, e);
+            });
+        }
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
                      basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
@@ -497,6 +531,8 @@ int sessions(Context& context) {
     context.mtp = &mtp;
     context.mtp_on = &mtp_on;
     context.mtp_kv = &mtp_kv;
+    context.df2_w = &df2_w;
+    context.df2_on = &df2_on;
     context.n_vocab = &n_vocab;
     context.grammar_vocab = &grammar_vocab;
     context.native_head = &native_head;

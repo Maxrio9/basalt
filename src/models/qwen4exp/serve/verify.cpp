@@ -162,8 +162,15 @@ int QfnEngine::init_verify() {
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
-    ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err) ||
+    // The predictor and staged PCIe copies are optional. A parity run serves misses directly.
+    if (!o.deterministic_parity) ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    if (df2_on) ver.set_dflash_taps(df2_w.tap_layers());
+    int ver_max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+    if (df2_on && o.batch > 0) {   // --exp df2_max_t: the NVFP4 DFlash 2 engine's batched windows (default 40 rows)
+        const int df2_t = (int) basalt::core::exp_flag("df2_max_t", 40.0);
+        ver_max_t = std::clamp(df2_t, ver_max_t, basalt::kernels::kVerifyMaxT);
+    }
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
@@ -173,7 +180,7 @@ int QfnEngine::init_verify() {
         ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
     }
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err)) {
+    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
@@ -210,7 +217,7 @@ int QfnEngine::capture_windows() {
         return 1;
     }
     S = o.spec;
-    S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+    S_mtp = df2_on ? S : (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S);   // the MTP's windows; suffixes go up to S
     if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? basalt::core::kMtpChainMax : S_mtp) - 1);
     if (mtp_on && !mtp.prewarm(err)) {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());

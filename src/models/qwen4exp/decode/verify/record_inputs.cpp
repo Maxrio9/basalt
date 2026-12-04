@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/diag.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -14,6 +15,19 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+// The host publishes the gathered rows before the graph reaches this point, and
+// the layer joins both projections before the next window can reuse staging.
+float* Verifier::WindowRecorder::ple_rows(cudaStream_t stream) {
+    if (const auto* table = ss.ple.table->device_q8_table()) {
+        kernels::ple_gather_q8_device(table, ss.ple.table->rows(), ss.ple.table->head_dim(),
+                                     reinterpret_cast<const uint32_t*>(v_.m_ple_), T, v_.ple_, stream);
+        return v_.ple_;
+    }
+    if (kCudaCC == 121 && exp_flag("gb10_mapped_ple", 0.0) != 0.0) return v_.m_ple_;
+    kernels::copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, stream);
+    return v_.ple_;
+}
+
 // layer 1's PLE projections on their side branch: the host-gated rows' wait, their copy and the two GEMVs; layer 1
 // joins it before its PLE window
 bool Verifier::WindowRecorder::ple_fork() {
@@ -22,9 +36,9 @@ bool Verifier::WindowRecorder::ple_fork() {
         cudaEventRecord(v_.ev_ple_fork_, cs);
         cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
         wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
-        copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
-        bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
-        bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
+        float* rows = ple_rows(v_.ple_s_);
+        bf16_gemv_fp32_mmvf_multi(rows, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+        bf16_gemv_fp32_mmvf_multi(rows, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
         err = std::string("verify PLE side: ") + e.what();

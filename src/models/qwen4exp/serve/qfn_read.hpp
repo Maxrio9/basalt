@@ -11,8 +11,8 @@ public:
     using PfPart = QfnEngine::PfPart;
     /// `ids`: the prompt's tokens indexed by position (valid from the part's first), `view`: the session state the part is
     /// read into, `last`: the position of the prompt's last token (the one its first window feeds).
-    QfnRead(QfnEngine& rt, basalt::core::SessionState* view, const int64_t* ids, int64_t last)
-        : rt_(rt), view(view), ids(ids), last(last) {}
+    QfnRead(QfnEngine& rt, basalt::core::SessionState* view, const int64_t* ids, int64_t last, int slot_b = 0)
+        : rt_(rt), view(view), ids(ids), last(last), slot_b_(slot_b) {}
 
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
@@ -40,6 +40,7 @@ private:
     bool ov_copied = false;
     bool beside_ = false;
     int64_t resumed_chunk = 0;
+    int slot_b_ = 0;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

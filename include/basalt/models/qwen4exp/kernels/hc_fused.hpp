@@ -41,6 +41,7 @@ struct HcFusedArgs {
     float* rs = nullptr;                ///< [T][hc]
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
+    float* mixed_tap = nullptr;         ///< optional [T][n_embd] mirror written beside `mixed` (zero extra barrier)
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
     const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
     float* logits = nullptr;            ///< [T][512]

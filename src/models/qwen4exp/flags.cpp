@@ -37,6 +37,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;
     else if (a == "--diag-main-card-bits") basalt::core::diagnostics().main_card_bits = true;
+    else if (a == "--deterministic-parity") o.deterministic_parity = true;
     else if (a == "--diag-fixed-experts") o.diag_fixed_experts = true;
     else if (a == "--stage-timing") o.stage_timing = true;
     else if (a == "--graph-only") { o.graph_only = true; o.generates = false; }
@@ -62,6 +63,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
+    else if (a == "--dflash2") o.dflash2_dir = args.next("--dflash2");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
@@ -81,7 +83,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
-        if (o.drafter != "mtp" && o.drafter != "dflash2") { basalt::log::error("basalt", "--drafter: mtp or dflash2"); { code = 2; return true; } }
+        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dflash2-nvfp4") {
+            basalt::log::error("basalt", "--drafter: mtp, dflash2 or dflash2-nvfp4");
+            { code = 2; return true; }
+        }
     }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});

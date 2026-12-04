@@ -34,7 +34,19 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
+    if (o.deterministic_parity) {
+        if (!o.serve || multi_gpu || o.peer_device >= 1 || o.diag_fixed_experts || o.vram_elastic) {
+            basalt::log::error("basalt", "--deterministic-parity requires single-GPU --serve and static expert tiers");
+            return 2;
+        }
+        // One GEN at a time. Keep profile hits on the card and compute every decode miss on the CPU.
+        o.batch = 0;
+        o.suffix_draft = 0;
+        o.adapt_swaps = o.peer_adapt_swaps = 0;
+        o.pcie_frac = 0;
+        basalt::log::info("basalt", "deterministic parity: solo, fixed MTP width, static decode residency, CPU misses");
+    }
+    if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
@@ -75,7 +87,7 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "ram" && o.ple_io != "mapped") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
@@ -150,6 +162,7 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
+    if (o.df2_nvfp4() && !o.spec_given) o.spec = 8;
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
     const bool no_spec = o.serve && o.spec < 2;
@@ -158,11 +171,20 @@ bool normalize_speculation_options(Options& o) {
         o.suffix_draft = 0;
         o.mtp.clear();
         o.dflash2.clear();
+        o.dflash2_dir.clear();
+        if (o.drafter == "dflash2-nvfp4") o.drafter.clear();
+    }
+    // the NVFP4 DFlash 2 engine (--dflash2 <dir>, --drafter dflash2-nvfp4) runs in place of the MTP and of the pack's
+    // BF16 block drafter, at most one block (8 rows) a window
+    if (o.df2_nvfp4() && o.spec >= 2) {
+        o.mtp.clear();
+        o.dflash2.clear();
+        if (o.spec > 8) o.spec = 8;
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0 && !o.df2_nvfp4()) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
     }

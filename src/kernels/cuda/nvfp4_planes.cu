@@ -82,6 +82,55 @@ struct F8Values {   // E4M3 codes [rows][K] times a scale per row
         return v * row_scales[i / K];
     }
 };
+struct Bf16Values {   // raw BF16 [rows][K]
+    const uint16_t* data;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
+        return __uint_as_float((uint32_t) data[i] << 16);
+    }
+};
+struct Q80p6Values {   // Q8_0 6+2 bit planes [n_valid][K], zero past n_valid
+    const uint8_t* rows;
+    int64_t n_valid;
+    int64_t B;
+    int64_t row_bytes;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t K) const {
+        const int64_t r = i / K;
+        if (r >= n_valid) return 0.0f;
+        const int64_t c = i - r * K;
+        const int64_t b = c >> 5;
+        const int idx = (int) (c & 31);
+        const uint8_t* row = rows + r * row_bytes;
+        const float d = __half2float(reinterpret_cast<const __half*>(row)[b]);
+        const uint8_t nib_b = row[B * 2 + b * 16 + (idx >> 3) * 4 + (idx & 3)];
+        const uint32_t u_nib = ((idx & 4) ? (nib_b >> 4) : (nib_b & 0x0Fu)) & 0x0Fu;
+        const int sh = 2 * ((idx >> 2) & 3);
+        const uint32_t u_top = (row[B * 18 + b * 8 + (idx >> 4) * 4 + (idx & 3)] >> sh) & 3u;
+        const uint32_t u_low = (row[B * 26 + b * 8 + (idx >> 4) * 4 + (idx & 3)] >> sh) & 3u;
+        const uint32_t u = (u_top << 6) | (u_nib << 2) | u_low;
+        return d * (float) (int8_t) (u ^ 0x80u);
+    }
+};
+struct Q80p4Values {   // Q8_0 4+4 bit planes [n_valid][K], zero past n_valid
+    const uint8_t* rows;
+    int64_t n_valid;
+    int64_t B;
+    int64_t row_bytes;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t K) const {
+        const int64_t r = i / K;
+        if (r >= n_valid) return 0.0f;
+        const int64_t c = i - r * K;
+        const int64_t b = c >> 5;
+        const int idx = (int) (c & 31);
+        const uint8_t* row = rows + r * row_bytes;
+        const float d = __half2float(reinterpret_cast<const __half*>(row)[b]);
+        const int off = b * 16 + (idx >> 3) * 4 + (idx & 3);
+        const uint8_t hb = row[B * 2 + off], lb = row[B * 18 + off];
+        const uint32_t u_hi = (idx & 4) ? (hb >> 4) : (hb & 0x0Fu);
+        const uint32_t u_lo = (idx & 4) ? (lb >> 4) : (lb & 0x0Fu);
+        const uint32_t u = (u_hi << 4) | u_lo;
+        return d * (float) (int8_t) (u ^ 0x80u);
+    }
+};
 template <class V>
 __global__ void amax_kernel(V val, int64_t n, int64_t K, unsigned* __restrict__ amax) {
     float m = 0.0f;
@@ -174,12 +223,37 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
     round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
+void from_q80p(const void* q80p_rows, int64_t n_valid, int64_t rows, int64_t K, void* planes, float* scale, void* stream,
+               bool four_bit_planes) {
+    if (!fits(rows, K) || K % 32 != 0 || n_valid < 0 || n_valid > rows || !q80p_rows || !planes || !scale) {
+        basalt::log::error("basalt", "nvfp4p::from_q80p: %lld/%lld x %lld (4bit=%d)", (long long) n_valid,
+                           (long long) rows, (long long) K, four_bit_planes ? 1 : 0);
+        std::exit(1);
+    }
+    const int64_t B = K / 32;
+    if (four_bit_planes) {
+        round_planes(Q80p4Values{(const uint8_t*) q80p_rows, n_valid, B, B * 34}, rows, K, planes, scale,
+                     (cudaStream_t) stream);
+    } else {
+        round_planes(Q80p6Values{(const uint8_t*) q80p_rows, n_valid, B, B * 34}, rows, K, planes, scale,
+                     (cudaStream_t) stream);
+    }
+}
+
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
     if (!fits(rows, K)) {
         basalt::log::error("basalt", "nvfp4p::from_f8: %lld x %lld", (long long) rows, (long long) K);
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_bf16(const void* bf16, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K)) {
+        basalt::log::error("basalt", "nvfp4p::from_bf16: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    round_planes(Bf16Values{static_cast<const uint16_t*>(bf16)}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels::nvfp4p

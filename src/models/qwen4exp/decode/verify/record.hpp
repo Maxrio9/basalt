@@ -2,6 +2,7 @@
 
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
@@ -22,6 +23,7 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
+    float* ple_rows(cudaStream_t stream);
     bool pre(int64_t l);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);

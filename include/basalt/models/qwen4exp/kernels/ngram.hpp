@@ -130,7 +130,7 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 /// The table is a section of the model file, which the expert source maps and the loaders read. Direct mode drops
 /// its own mapping after the header parse, and its reader opens the file as one mapped elsewhere, so those views do
 /// not serialize its reads (see DirectFile::open).
-enum class PleIo { Direct, Mmap };
+enum class PleIo { Direct, Mmap, MappedGpu };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -220,11 +220,17 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    const uint8_t* device_q8_table() const;
+    // Publish either decoded rows or the row indices consumed by the device gather.
+    bool stage_verify_rows(const uint32_t* rows, size_t n_tokens, float* mapped, std::string& err);
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
 
+
+void ple_gather_q8_device(const uint8_t* table, uint64_t row_count, int head_dim,
+                          const uint32_t* indices, int tokens, float* out, void* stream);
 
 }  // namespace basalt::kernels

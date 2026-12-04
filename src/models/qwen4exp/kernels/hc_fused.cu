@@ -748,8 +748,10 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += u.g[(k * HC + c) * nc + col];
-        a.mixed[(size_t) k * N + c0 + col] = s / (float) HC;
-        if (q8i) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + c0 / 32, tid & 31);
+        const float mv = s / (float) HC;
+        a.mixed[(size_t) k * N + c0 + col] = mv;
+        if (a.mixed_tap != nullptr) a.mixed_tap[(size_t) k * N + c0 + col] = mv;
+        if (q8i) hc_q8_1_store_native(mv, static_cast<HcQ81*>(a.xq), k * (N / 32) + c0 / 32, tid & 31);
     }
     stamp<DBG>(dbg, b, 5, tid);
 }
@@ -1617,6 +1619,7 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         at(b.rs, (size_t) HC);
         at(b.inject_out, (size_t) HC);
         at(b.mixed, (size_t) N);
+        at(b.mixed_tap, (size_t) N);
         at(b.xn, (size_t) D);
         at(b.logits, (size_t) NE);
         at(b.ids, (size_t) KT);

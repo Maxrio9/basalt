@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_q4.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
@@ -275,13 +276,94 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
+    const bool df2 = rt_.df2_on;
+    const int64_t keep_a = df2 ? std::max<int64_t>(a0, b0 - rt_.df2_w.ring_cells()) : b0;
+    uint16_t* df2_tap = nullptr;
+    void* df2_host = nullptr;
+    int64_t df2_cap = 0;
+    bool df2_pinned = false;
+    std::string df2_err;
+    struct Df2Guard {
+        basalt::prefill::Prefill& head;
+        uint16_t*& tap;
+        void*& host;
+        bool& pinned;
+        ~Df2Guard() {
+            head.on_chunk = nullptr;
+            head.on_tap = nullptr;
+            head.tap_mask = 0;
+            if (tap != nullptr) {
+                const basalt::core::OnDevice on0(0);
+                if (pinned) cudaFreeHost(host);
+                else cudaFree(tap);
+                tap = nullptr;
+                host = nullptr;
+            }
+        }
+    } df2_guard{head, df2_tap, df2_host, df2_pinned};
+    if (df2) {
+        const auto& taps = rt_.df2_w.tap_layers();
+        head.tap_mask = rt_.df2_w.tap_mask();
+        head.on_tap = [&](int64_t layer, const uint16_t* mixed_bf, int64_t T, int64_t p0, void* stream) {
+            if (p0 + T <= keep_a || !df2_err.empty()) return;
+            const int64_t s_off = std::max<int64_t>(0, keep_a - p0);
+            const int64_t keep_n = T - s_off;
+            int slot = -1;
+            for (size_t i = 0; i < taps.size(); ++i)
+                if (taps[i] == layer) { slot = (int) i; break; }
+            if (slot < 0) return;
+            const basalt::core::OnDevice on0(0);
+            if (keep_n > df2_cap) {
+                if (df2_tap != nullptr) {
+                    if (df2_pinned) cudaFreeHost(df2_host);
+                    else cudaFree(df2_tap);
+                    df2_tap = nullptr;
+                    df2_host = nullptr;
+                    df2_cap = 0;
+                    df2_pinned = false;
+                }
+                const size_t bytes = (size_t) keep_n * kQ4Df2Targets * kQ4Df2Width * sizeof(uint16_t);
+                if (cudaMalloc((void**) &df2_tap, bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    void* hp = nullptr;
+                    void* dp = nullptr;
+                    if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess ||
+                        cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) {
+                        if (hp) cudaFreeHost(hp);
+                        df2_err = "qwen4exp dflash2: out of memory allocating prompt tap buffer";
+                        return;
+                    }
+                    df2_host = hp;
+                    df2_tap = static_cast<uint16_t*>(dp);
+                    df2_pinned = true;
+                }
+                df2_cap = keep_n;
+            }
+            try {
+                q4df2_copy_tap_bf16(mixed_bf + (size_t) s_off * kQ4Df2Width, (int) keep_n, slot, df2_tap, stream);
+            } catch (const std::exception& ex) {
+                df2_err = ex.what();
+            }
+        };
+    }
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
-        std::vector<int32_t> nxt((size_t) T);
-        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
-        if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+    const auto on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+        if (df2 && p0 + T > keep_a) {   // the NVFP4 DFlash 2 engine's context: the prompt taps its ring can still reach
+            if (!df2_err.empty()) { ce = df2_err; return false; }
+            const int64_t s_off = std::max<int64_t>(0, keep_a - p0);
+            const int64_t keep_n = T - s_off;
+            const basalt::core::OnDevice on0(0);
+            if (!rt_.df2_hooks[(size_t) slot_b_].commit_bf16_prompt(df2_tap, p0 + s_off, (int) keep_n, rt_.main_cs, ce))
+                return false;
+        }
+        if (rt_.mtp_on) {
+            std::vector<int32_t> nxt((size_t) T);
+            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
+            // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
+            const bool batched = !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
+            if (!ce.empty() || (!batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+        }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
@@ -291,7 +373,6 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         basalt::core::progress_beat();
         return true;
     };
-    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
@@ -305,7 +386,6 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             ok = read_part(a0, b0, e);
         }
     }
-    head.on_chunk = nullptr;
     return ok;
 }
 

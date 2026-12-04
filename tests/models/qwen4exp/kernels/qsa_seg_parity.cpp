@@ -367,6 +367,8 @@ int main(int argc, char** argv) {
                 tot += d;
             }
             if (int8) {
+                // Compare speculative indexer writes before commit restores the tail and rewrites pooled keys.
+                cmp_state(tot, false);
                 // commit the window's kept rows on a restored tail, then advance
                 for (int j = 0; j < w.S; ++j) commit_solo(w, j);
                 commit_seg(w);

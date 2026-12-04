@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -41,6 +42,11 @@ int vision(Context& context) {
     if (has_ple) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+        if (o.ple_io == "mapped") {
+            if (basalt::core::kCudaCC != 121 || multi_gpu)
+                return fatal_start_error("--ple-io mapped requires a single GB10");
+            pio.mode = basalt::kernels::PleIo::MappedGpu;
+        }
         pio.lock = o.ple_io == "ram";
         pio.consts = ple_consts;
         const auto tpl = Clock::now();

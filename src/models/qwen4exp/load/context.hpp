@@ -2,6 +2,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_nvfp4.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -80,6 +81,8 @@ struct Context {
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* df_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
+    basalt::models::qwen4exp::Qwen4Dflash2Weights* df2_w = nullptr;
+    const bool* df2_on = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
     basalt::core::NativeHead* native_head = nullptr;

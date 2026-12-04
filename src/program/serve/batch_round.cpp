@@ -40,6 +40,7 @@ struct SlotWin {
     double win_ms = 0;
     bool have_parts = false;
     basalt::core::WindowParts parts{};
+    bool emitted_early = false;
 };
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
@@ -260,20 +261,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     return true;
 }
 
-// The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
-bool Runtime::slot_window_end(int b, SlotWin& w) {
+// Emit one non-reading slot's window output early (ahead of draft synchronization) so all slots flush concurrently
+// with verifier commit + DFlash2 draft execution on the GPU.
+void Runtime::slot_window_emit(int b, SlotWin& w) {
+    if (w.reading || w.emitted_early) return;
+    w.emitted_early = true;
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
-    const int T = w.T, a = w.a;
-    const char* fin = w.fin;
-    if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
-        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-            return false;
-        }
-        sl.gap_armed = false;   // the first window after a read is not judged
-        return true;
-    }
     double emit_ms_w = 0;   // the write itself, the gap warning's emit
     {
         const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
@@ -308,6 +302,24 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (!w.line.empty()) decode_tokens += w.kept;   // an empty line: the grammar's dead end on row 0 sent no token
     }
     basalt::core::progress_beat();
+}
+
+// The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
+bool Runtime::slot_window_end(int b, SlotWin& w) {
+    BSlot& sl = bs[(size_t) b];
+    basalt::model::ModelSession& s = slot_session(b);
+    const int T = w.T, a = w.a;
+    const char* fin = w.fin;
+    if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+            return false;
+        }
+        sl.gap_armed = false;   // the first window after a read is not judged
+        return true;
+    }
+    const bool already_emitted = w.emitted_early;
+    if (!already_emitted) slot_window_emit(b, w);
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
@@ -357,7 +369,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
     }
     if (fin != nullptr) end_slot(b, fin);
-    std::fflush(stdout);
+    if (!already_emitted || fin != nullptr) std::fflush(stdout);
     return true;
 }
 
@@ -1024,6 +1036,16 @@ bool Runtime::batch_round() {
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
+        if (group.size() > 1) {
+            bool any_emitted = false;
+            for (const size_t i : group) {
+                if (!wins[i].reading) {
+                    slot_window_emit(act[i], wins[i]);
+                    any_emitted = true;
+                }
+            }
+            if (any_emitted) std::fflush(stdout);
+        }
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);

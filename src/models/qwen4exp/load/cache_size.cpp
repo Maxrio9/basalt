@@ -83,6 +83,10 @@ int cache_size(Context& context) {
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
+    if (o.deterministic_parity &&
+        (o.expert_cache < 1 || (size_t) o.expert_cache > profile.size())) {
+        return fatal_start_error("--deterministic-parity needs a positive --expert-cache count covered by the expert profile");
+    }
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
@@ -97,6 +101,9 @@ int cache_size(Context& context) {
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
         const int64_t mtp_bind = (!o.mtp.empty() && draft_head.loaded())
                                      ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0;
+        const int64_t df2_bind = (context.df2_on && *context.df2_on)
+                                     ? (int64_t) basalt::models::qwen4exp::Qwen4Dflash2Weights::finish_bytes_estimate(n_vocab, std::max(o.batch, 1)) : 0;
+        const int64_t draft_bind = mtp_bind + df2_bind;
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
@@ -134,7 +141,7 @@ int cache_size(Context& context) {
             std::string ce;
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
         }
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per
         // GiB mapped: a 1 GiB probe gives the rate, applied to the experts that stay out of the cache
         if (o.serve && o.resident_cpu_experts && expert_total_bytes > 0) {
@@ -153,7 +160,7 @@ int cache_size(Context& context) {
             }
             cudaGetLastError();
         }
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -165,7 +172,7 @@ int cache_size(Context& context) {
             : std::string();
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved%s (+%lld MiB for the "
                              "draft head, +%lld MiB for what loads after) -> %d slots",
-                     (double) free_b / 1073741824.0, (int) (reserve_b >> 20), raised.c_str(), (long long) (mtp_bind >> 20),
+                     (double) free_b / 1073741824.0, (int) (reserve_b >> 20), raised.c_str(), (long long) (draft_bind >> 20),
                      (long long) (late_b >> 20), o.expert_cache);
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
@@ -194,7 +201,7 @@ int cache_size(Context& context) {
             ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
-            const int64_t fit_mib = ((int64_t) free_b - mtp_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;
+            const int64_t fit_mib = ((int64_t) free_b - draft_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 const int64_t rb = std::max<int64_t>((int64_t) r << 20, late_room + ((int64_t) vram_floor_mib() << 20));
@@ -270,7 +277,7 @@ int cache_size(Context& context) {
             return fatal_start_error(basalt::core::exact_slots_refusal(
                 o.expert_cache, basalt::core::blobs_within(blobs, (uint64_t) free_room), "", free_b, o.vram_reserve_mib));
         }
-        sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
+        sized_slots.assign(blobs.begin(), blobs.begin() + (o.deterministic_parity ? asked : n_sized));
         o.expert_cache = (int) sized_slots.size();
     }
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve

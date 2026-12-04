@@ -31,10 +31,24 @@ void QfnSession::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
-int QfnSession::round_rows(int slots) const { return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT)); }
+int QfnSession::round_rows(int slots) const {
+    if (e_.df2_on) {
+        int br = batch_rows();
+        if (slots >= 8 && e_.df2_c8_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c8_cap_));
+        else if (slots >= 4 && e_.df2_c4_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c4_cap_));
+        return br;
+    }
+    return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT));
+}
+
+bool QfnSession::measured_rounds() const { return !e_.df2_on || e_.df2_measured_ > 0; }
 
 int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
-int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+int QfnSession::max_window() const {
+    if (e_.df2_on && e_.df2_busy_slots_ > 0 && e_.slots_running_ >= e_.df2_busy_slots_)
+        return e_.df2_busy_window_;
+    return e_.solo() ? (e_.has_drafter() ? e_.S : 1) : e_.batch_spec ? e_.S : 1;
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
@@ -115,6 +129,48 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
     } else if (!rt.ver.commit_slots(nk, err)) {
         return {Status::Error, err};
     }
+    const bool skip_df2_commit = rt.df2_on && rt.df2_busy_slots_ > 0 && rt.slots_running_ >= rt.df2_busy_slots_ && rt.df2_busy_window_ <= 1;
+    if (rt.df2_on && !skip_df2_commit) {
+        Qwen4Dflash2Hook* hooks[basalt::kernels::kVerifyMaxT] = {};
+        int32_t seg_of_row[basalt::kernels::kVerifyMaxT] = {};
+        int32_t row_idx[basalt::kernels::kVerifyMaxT] = {};
+        int32_t pos_h[basalt::kernels::kVerifyMaxT] = {};
+        int total = 0;
+        for (int i = 0; i < n; ++i) {
+            QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            hooks[i] = &rt.df2_hooks[(size_t) s.b_];
+            for (int k = 0; k < kept[i]; ++k) {
+                if (total >= basalt::kernels::kVerifyMaxT) {
+                    std::string ignore_e;
+                    (void) rt.commit_settle(ignore_e);
+                    return {Status::Error, "qwen4exp dflash2: kept rows exceed kVerifyMaxT"};
+                }
+                seg_of_row[total] = i;
+                row_idx[total] = s.r0_ + k;
+                pos_h[total] = (int32_t) (s.pos0_ + k);
+                ++total;
+            }
+        }
+        bool df_ok = true;
+        if (n == 1 && !rt.df2_batch.on()) {
+            df_ok = hooks[0]->commit_seq(rt.ver.dflash_tap(), rt.ver.dflash_tap_rows(),
+                                        static_cast<QfnSession*>(sessions[0])->pos0_, kept[0], rt.df2_stream_, err);
+        } else {
+            df_ok = rt.df2_batch.commit_kept(hooks, n, seg_of_row, row_idx, pos_h, total, rt.ver.dflash_tap(),
+                                             rt.ver.dflash_tap_rows(), rt.df2_stream_, err);
+        }
+        if (!df_ok) {
+            std::string ignore_e;
+            (void) rt.commit_settle(ignore_e);
+            return {Status::Error, err};
+        }
+        if (cudaEventRecord(rt.df2_tap_done_, rt.df2_stream_) != cudaSuccess) {
+            std::string ignore_e;
+            (void) rt.commit_settle(ignore_e);
+            return {Status::Error, std::string("dflash2 tap event: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+        rt.df2_tap_armed_ = true;
+    }
     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return {};
 }
@@ -128,10 +184,11 @@ Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     QfnEngine& rt = e_;
-    if (count == 1 && static_cast<QfnSession*>(peers[0])->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
+    if (count == 1 && static_cast<QfnSession*>(peers[0])->solo_now())
+        return rt.solo_draft(anchors[0], pos[0], (n != nullptr && n[0] > 0) ? n[0] : (rt.S - 1));
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
     QfnSession* ss[MR] = {};
@@ -142,6 +199,30 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     }
     const Clock::time_point d0 = Clock::now();
     std::string err;
+    if (rt.df2_on) {
+        Qwen4Dflash2Hook* hooks[MR] = {};
+        int want[MR] = {};
+        for (int i = 0; i < count; ++i) {
+            hooks[i] = &rt.df2_hooks[(size_t) ss[i]->b_];
+            want[i] = (count == 1 && rt.df2_solo_drafts_ > 0 && rt.ver.all_resident())
+                          ? (rt.S - 1)
+                          : ((n != nullptr && n[i] > 0) ? std::min(n[i], rt.S - 1) : (rt.S - 1));
+            ss[i]->since_draft_ = 0;
+        }
+        Result dr;
+        if (count == 1 || !rt.df2_batch.on()) {
+            dr = hooks[0]->draft_begin(anchors[0], pos[0], want[0], rt.df2_stream_);
+        } else {
+            dr = rt.df2_batch.draft(hooks, anchors, pos, want, count, rt.df2_stream_);
+        }
+        if (!dr.ok()) {
+            std::string ce;
+            (void) rt.commit_settle(ce);
+            return dr;
+        }
+        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        return {};
+    }
     int ord[MR];
     for (int i = 0; i < count; ++i) ord[i] = i;
     sort_small(ord, count, [&](int x1, int x2) {
@@ -198,6 +279,12 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
 // every draft the chain made (a lookup proposal is matched against the first)
 Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
+    if (e_.df2_on) {
+        Result dr = e_.df2_hooks[(size_t) b_].draft_end(ids, conf, max_n, n, e_.df2_stream_);
+        std::string err;
+        if (!e_.commit_settle(err) && dr.ok()) return {Status::Error, err};
+        return dr;
+    }
     n = std::min(n_dr_, max_n);
     std::copy(dr_, dr_ + n, ids);
     std::copy(dp_, dp_ + n, conf);
@@ -206,6 +293,30 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
+    if (e_.df2_on) {
+        if (e_.df2_fixed_win_ > 0) {
+            const int cap = e_.df2_fixed_win_ == 1 ? e_.S : std::min(e_.S, e_.df2_fixed_win_);
+            return std::min(cap, n + 1);
+        }
+        if (e_.df2_solo_policy_ > 0 && e_.ver.all_resident() && (solo_now() || e_.slots_running_ <= 1)) {
+            const int lim = std::min(e_.S, n + 1);
+            if (lim <= 1) return 1;
+            const double rc = std::max(0.0, e_.df2_row_cost_);
+            int best_T = 1;
+            double best_rate = 1.0, expected = 1.0, joint = 1.0;
+            for (int T = 2; T <= lim; ++T) {
+                joint *= std::clamp((double) chance[T - 2], 0.0, 1.0);
+                expected += joint;
+                const double rate = expected / (1.0 + rc * (double) (T - 1));
+                if (rate >= best_rate) {
+                    best_rate = rate;
+                    best_T = T;
+                }
+            }
+            return best_T;
+        }
+        return 0;
+    }
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     int T = 1;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(chance, T - 1, solo_now() ? e_.solo_cum_.th() : cum_.th())) ++T;

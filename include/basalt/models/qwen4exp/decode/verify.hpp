@@ -397,6 +397,17 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+    /// DFlash 2 target tap layers (capture `mixed_` at attention half=0 of these layer indices).
+    void set_dflash_taps(const std::vector<int>& layers) { dflash_tap_layers_ = layers; }
+    const float* dflash_tap() const { return dflash_tap_; }
+    int dflash_tap_rows() const { return max_t_; }
+    bool all_resident() const { return all_resident_; }
+    int dflash_tap_slot(int64_t layer) const {
+        for (size_t i = 0; i < dflash_tap_layers_.size(); ++i)
+            if (dflash_tap_layers_[i] == layer) return (int) i;
+        return -1;
+    }
+
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -771,6 +782,8 @@ private:
     float* ple_win_ = nullptr;   // 2 * T * hc_dim
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
+    std::vector<int> dflash_tap_layers_;
+    float* dflash_tap_ = nullptr;   // [dflash_tap_layers.size()][max_t_][N]
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

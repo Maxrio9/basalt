@@ -47,9 +47,16 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
 /// drafter, whose products only shape drafts (every draft is verified exactly).
 void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
 
+/// The same from Q8_0 bit planes (`q80p`, rows [0, n_valid) valid, rows [n_valid, rows) zero-padded).
+void from_q80p(const void* q80p_rows, int64_t n_valid, int64_t rows, int64_t K, void* planes, float* scale, void* stream,
+               bool four_bit_planes = false);
+
 /// The same from an E4M3 matrix (codes [rows][K]) with an FP32 scale per row (row_scales, device), for the MTP drafter's
 /// head, whose products only shape drafts.
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
+
+/// The same from a BF16 matrix [rows][K] (uint16_t raw BF16 bits), for DFlash 2 weights loaded from SafeTensors.
+void from_bf16(const void* bf16, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
 
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);

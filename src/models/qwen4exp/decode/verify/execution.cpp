@@ -207,7 +207,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ar_on()) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            if (!ss.ple.table->stage_verify_rows(ple_rows, (size_t) T, h_ple_, err)) {
                 release_gpu_waits(5000);
                 (void) peer_released();
                 return false;
@@ -220,7 +220,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
     if (ple_early) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+        if (!ss.ple.table->stage_verify_rows(ple_rows, (size_t) T, h_ple_, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
             return false;
@@ -325,7 +325,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !ple_early) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            if (!ss.ple.table->stage_verify_rows(ple_rows, (size_t) T, h_ple_, err)) {
                 release_gpu_waits(5000);
                 (void) peer_released();
                 return -1;
@@ -421,7 +421,13 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (commit_pending_ && cudaEventQuery(commit_done_) == cudaSuccess) commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     gm.mark(0);
-    if (prof_on_) collect_profile();   // the window's GPU stage stamps
+    if (prof_on_) {
+        collect_profile();   // the window's GPU stage stamps
+        if (prof_windows_ >= 128) {
+            const std::string pr = profile_report();
+            if (!pr.empty()) basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+        }
+    }
     gm.mark(1);
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to

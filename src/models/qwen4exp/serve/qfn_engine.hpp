@@ -50,6 +50,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_nvfp4.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -462,6 +463,7 @@ private:
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
+    bool has_drafter() const { return mtp_on || df_on || df2_on; }
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
@@ -489,6 +491,19 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{};
+    // ---- DFlash 2 drafter state (per-slot KV rings + batch block drafter + non-blocking stream)
+    cudaStream_t df2_stream_{};
+    cudaEvent_t df2_tap_done_{};
+    bool df2_tap_armed_{};
+    std::vector<Qwen4Dflash2Hook> df2_hooks{};
+    Qwen4Dflash2Batch df2_batch{};
+    int df2_fixed_win_{};
+    int df2_measured_{};
+    int df2_solo_policy_{1};
+    int df2_solo_drafts_{1};
+    double df2_row_cost_{0.035};
+    int df2_c4_cap_{0};
+    int df2_c8_cap_{0};
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);
@@ -528,6 +543,8 @@ private:
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
+    int df2_busy_slots_ = 0;      ///< active slots at which to shorten DFlash2 windows (zero disables)
+    int df2_busy_window_ = 1;    ///< target rows per slot in a busy round, anchor included
     int slots_running_ = 1;            ///< the slots of the last round
 
     int init_prompt();

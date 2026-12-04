@@ -277,6 +277,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_win_ = b.take<float>(2 * T * HC * N);
         ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
         ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+        if (!dflash_tap_layers_.empty())
+            dflash_tap_ = b.take<float>((uint64_t) dflash_tap_layers_.size() * T * N);
     };
     Bump count;
     carve(count);

@@ -111,7 +111,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         last_seg_len_[sg] = n;
         r0 += n;
     }
-    if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    if (do_ple && !ss_->ple.table->stage_verify_rows(ple_rows, (size_t) R, h_ple_, err)) return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;

@@ -44,6 +44,16 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             return false;
         }
     }
+    if (df2_on) {
+        const basalt::core::OnDevice on0(0);
+        if (df2_stream_ != nullptr && cudaStreamSynchronize(df2_stream_) != cudaSuccess) {
+            e = std::string("zeroing slot ") + std::to_string(b) + "'s dflash2 stream: " +
+                cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        df2_tap_armed_ = false;
+        if ((size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
+    }
     return true;
 }
 
@@ -83,6 +93,8 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     if (kv_floor <= 0) return;
     std::string e;
+    if (!commit_settle(e)) basalt::log::warn("basalt serve", "commit settle before KV trim: %s", e.c_str());
+    e.clear();
     basalt::core::SessionState& u = slot_state(b);
     const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
     if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
@@ -135,7 +147,8 @@ size_t QfnEngine::running_bytes(int b) {
     std::string err;
     if (!basalt::core::conversation_session_sizes(g, slot_state(b), z, err)) return 0;
     const basalt::core::SessionState& u = slot_state(b);
-    return kHeadBytes + z.gdn + (u.ple_hist ? z.ple : 0) + (size_t) u.qsa_alloc * (z.tail + z.dead + z.block_pos);
+    return kHeadBytes + z.gdn + (u.ple_hist ? z.ple : 0) + (size_t) u.qsa_alloc * (z.tail + z.dead + z.block_pos) +
+           (df2_on && (size_t) b < df2_hooks.size() ? df2_hooks[(size_t) b].running_bytes() : 0);
 }
 
 // the head holds the PLE hash's last two tokens; the regions: the GDN rows, the PLE's history, each layer's indexer tail
@@ -170,6 +183,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
         s.regions.push_back({st.idx_dead, z.dead});
         s.regions.push_back({st.idx_block_pos, z.block_pos});
     }
+    if (df2_on && (size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].running_state(pos, save, s);
     s.stream = nullptr;
     return true;
 }
@@ -200,6 +214,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (df2_on && (size_t) b < df2_hooks.size()) (void) df2_hooks[(size_t) b].running_restored(pos, head + kHeadBytes);
     return true;
 }
 
@@ -320,13 +335,22 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
+    if (df2_on) {
+        const basalt::core::OnDevice on0(0);
+        if (df2_stream_ != nullptr && cudaStreamSynchronize(df2_stream_) != cudaSuccess) {
+            e = std::string("dflash2 stream sync before prompt: ") + cudaGetErrorString(cudaGetLastError());
+            return 1;
+        }
+        df2_tap_armed_ = false;
+        if (r.pos == 0 && (size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
+    }
     if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
         const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
         sp.should_stop = nullptr;
         read_no_split_ = false;
         return wok ? 0 : 1;
     }
-    QfnRead rd(*this, &view, ids, last);
+    QfnRead rd(*this, &view, ids, last, b);
     const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
     sp.should_stop = nullptr;
     // the read advanced the PLE hash's token window on the view: it is the slot's

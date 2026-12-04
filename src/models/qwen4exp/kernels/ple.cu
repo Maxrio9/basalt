@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdio>
@@ -33,6 +34,20 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int THREADS = 256;
+
+__global__ void gather_q8_rows(const uint8_t* table, uint64_t rows, int hd, const uint32_t* indices, float* out) {
+    const uint32_t row = indices[blockIdx.x];
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        float value = 0.0f;
+        if (row < rows) {
+            const size_t block = (size_t) row * (hd / 32) + j / 32;
+            const uint8_t* q = table + 34 * block;
+            value = __half2float(*reinterpret_cast<const __half*>(q)) *
+                    (float) reinterpret_cast<const int8_t*>(q + 2)[j % 32];
+        }
+        out[(size_t) blockIdx.x * hd + j] = value;
+    }
+}
 
 bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
@@ -211,6 +226,11 @@ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void
                                     "q8_1 scratch and the exact multi-column layout");
     native_quantize_q8_1(emb, q8_1, ple_n_embd(), T, stream);
     native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
+}
+
+void ple_gather_q8_device(const uint8_t* table, uint64_t rows, int hd, const uint32_t* indices,
+                          int tokens, float* out, void* stream) {
+    gather_q8_rows<<<tokens * PLE_N_HEADS, 128, 0, (cudaStream_t) stream>>>(table, rows, hd, indices, out);
 }
 
 }  // namespace basalt::kernels

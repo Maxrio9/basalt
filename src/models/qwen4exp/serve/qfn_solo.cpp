@@ -103,6 +103,11 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
         bias_bound_ = b;
     }
+    if (df2_on && df2_tap_armed_) {
+        if (cudaStreamWaitEvent(ver.stream(), df2_tap_done_, 0) != cudaSuccess)
+            return {Status::Error, std::string("dflash2 tap wait: ") + cudaGetErrorString(cudaGetLastError())};
+        df2_tap_armed_ = false;
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -128,21 +133,43 @@ Result QfnEngine::solo_kept(int keep) {
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
+    if (df2_on) {
+        const int b = std::max(0, solo_b_);
+        if (!df2_hooks[(size_t) b].commit_seq(ver.dflash_tap(), ver.dflash_tap_rows(), solo_pos_, keep, df2_stream_, e))
+            return {Status::Error, e};
+        if (cudaEventRecord(df2_tap_done_, df2_stream_) != cudaSuccess)
+            return {Status::Error, std::string("dflash2 tap event: ") + cudaGetErrorString(cudaGetLastError())};
+        df2_tap_armed_ = true;
+    }
     return {};
 }
 
 // the draft layer takes the window's rows and drafts on from the last row kept
 Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
-    (void) n;
     std::string e;
     solo_n_ = 0;
     if (df_on) return solo_draft_block(anchor, pos);
+    if (df2_on) {
+        if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+        const int b = std::max(0, solo_b_);
+        const int want = (df2_solo_drafts_ > 0 && ver.all_resident()) ? (S - 1) : (n > 0 ? std::min(n, S - 1) : (S - 1));
+        const Result dr = df2_hooks[(size_t) b].draft_begin(anchor, pos, want, df2_stream_);
+        std::string ce;
+        if (!dr.ok()) {
+            (void) ver.commit_flush(ce);
+            return dr;
+        }
+        if (!ver.commit_flush(ce)) return {Status::Error, ce};
+        if (solo_hook_ != nullptr) (*solo_hook_)();
+        return {};
+    }
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
-    mtp.set_cum_th(solo_cum_.th());
-    mtp.set_host_th(solo_cum_.th());
+    const float cutoff = o.deterministic_parity ? 0.0f : solo_cum_.th();
+    mtp.set_cum_th(cutoff);
+    mtp.set_host_th(cutoff);
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     std::string ce;
     bool flushed = true;
@@ -174,6 +201,10 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
 }
 
 Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
+    if (df2_on) {
+        const int b = std::max(0, solo_b_);
+        return df2_hooks[(size_t) b].draft_end(ids, conf, max_n, n, df2_stream_);
+    }
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);

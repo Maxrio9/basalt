@@ -143,6 +143,13 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         }
     }
     ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
+    if (df2_on && df2_tap_armed_) {
+        if (cudaStreamWaitEvent(ver.stream(), df2_tap_done_, 0) != cudaSuccess) {
+            e = std::string("dflash2 tap wait: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        df2_tap_armed_ = false;
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;

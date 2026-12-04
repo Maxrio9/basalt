@@ -117,6 +117,7 @@ struct CommonOptions {
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
+    bool deterministic_parity = false;  ///< fixed single-request Qwen4 parity gate
     int suffix_draft = 3;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)

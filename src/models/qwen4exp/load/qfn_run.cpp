@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
@@ -64,13 +65,27 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the MTP unless --drafter dflash2 asks for the pack's block drafter (its taps are read on the card that runs the
         // whole stack); the MTP keeps more of its drafts on chat without thinking
-        const bool block = !srcs.dflash2.empty() && (o.drafter == "dflash2" || (o.drafter.empty() && !has_mtp)) &&
+        // --dflash2 <dir> and --drafter dflash2-nvfp4 run the NVFP4 DFlash 2 engine (decode/dflash2_nvfp4.hpp) instead:
+        // the external directory's drafter or the pack's own dflash2 section, neither the MTP nor the BF16 block drafter
+        if (o.drafter == "dflash2-nvfp4" && o.dflash2_dir.empty() && srcs.dflash2.empty())
+            return fatal_start_error(o.model + " has no dflash2 section (--drafter dflash2-nvfp4; or --dflash2 <dir>)");
+        const bool nvfp4_df2 = o.df2_nvfp4();
+        const bool block = !nvfp4_df2 && !srcs.dflash2.empty() && (o.drafter == "dflash2" || (o.drafter.empty() && !has_mtp)) &&
                            o.gpus.mode != basalt::program::GpuMode::Split;
-        if (o.drafter == "dflash2" && !block)
+        if (o.drafter == "dflash2" && !block && !nvfp4_df2)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (block) o.dflash2 = o.model;
-        else if (has_mtp) o.mtp = o.model;
+        else if (has_mtp && !nvfp4_df2) o.mtp = o.model;
+        // --exp q80p_2048=1: a 2048-wide Q8_0 head in bit planes (q80p 4+4 screen, draft-seeded exact threshold).  The MTP
+        // draft head and the BF16 block drafter read the head's Q8_0 rows, so it stays off beside them.
+        if (basalt::core::exp_flag("q80p_2048", 0.0) != 0.0) {
+            const bool q8_rows = !o.mtp.empty() || !o.dflash2.empty();
+            if (q8_rows)
+                basalt::log::warn("basalt", "--exp q80p_2048=1 ignored: the %s reads the head's Q8_0 rows",
+                                  o.mtp.empty() ? "BF16 DFlash 2 drafter" : "MTP draft head");
+            basalt::kernels::q80p_set_2048(!q8_rows);
+        }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {
@@ -177,7 +192,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     bool multi_gpu = split_mode && !split_same;
     // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
-    const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
+    const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && !o.df2_nvfp4() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;

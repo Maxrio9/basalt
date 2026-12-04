@@ -8,6 +8,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 
+#include <cuda_runtime_api.h>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -158,6 +159,8 @@ enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
+    void* mapped_host = nullptr;
+    void* mapped_device = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     PleFormat fmt = PleFormat::IQ4_NL;
@@ -354,6 +357,28 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = impl_->reader.ram_data();
         impl_->locked = impl_->reader.locked();
     }
+    if (io.mode == PleIo::MappedGpu) {
+        if (impl_->fmt != PleFormat::Q8_0) {
+            err = "GB10 mapped PLE needs a Q8_0 table";
+            close();
+            return false;
+        }
+        cudaError_t status = cudaHostAlloc(&impl_->mapped_host, need, cudaHostAllocMapped);
+        if (status == cudaSuccess)
+            status = cudaHostGetDevicePointer(&impl_->mapped_device, impl_->mapped_host, 0);
+        if (status != cudaSuccess) {
+            err = std::string("GB10 mapped PLE allocation: ") + cudaGetErrorString(status);
+            close();
+            return false;
+        }
+        std::memcpy(impl_->mapped_host, impl_->data, need);
+        impl_->data = static_cast<const uint8_t*>(impl_->mapped_host);
+        delete impl_->file;
+        impl_->file = nullptr;
+        impl_->locked = true;
+        basalt::log::info("basalt", "GB10 mapped PLE: %llu Q8_0 rows, %.2f GiB shared by CPU and GPU",
+                          (unsigned long long) impl_->n_rows, (double) need / 1073741824.0);
+    }
     impl_->mode = io.mode;
     return true;
 }
@@ -397,6 +422,9 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
+    if (impl_->mapped_host != nullptr) cudaFreeHost(impl_->mapped_host);
+    impl_->mapped_host = nullptr;
+    impl_->mapped_device = nullptr;
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->mode = PleIo::Mmap;
@@ -515,6 +543,17 @@ bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err
 
 uint64_t PleTable::cache_rows() const {
     return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
+}
+
+const uint8_t* PleTable::device_q8_table() const {
+    return static_cast<const uint8_t*>(impl_->mapped_device);
+}
+
+bool PleTable::stage_verify_rows(const uint32_t* rows, size_t n_tokens, float* mapped, std::string& err) {
+    if (!device_q8_table()) return gather_batch(rows, n_tokens, mapped, err);
+    std::memcpy(mapped, rows, n_tokens * PLE_N_HEADS * sizeof(uint32_t));
+    impl_->bytes_read += n_tokens * PLE_N_HEADS * impl_->rb;
+    return true;
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {

@@ -5,7 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& err) {
-    if (rkeep_ == nullptr || rows > basalt::kernels::kVerifyMaxT) { err = "mtp: no room to keep the window rows"; return nullptr; }
+    if (rkeep_ == nullptr || rows < 1 || rows > basalt::kernels::kVerifyMaxT) { err = "mtp: no room to keep the window rows"; return nullptr; }
     const OnDevice on_device(device_);
     if (cudaMemcpyAsync(rkeep_, R_rows, (size_t) rows * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
@@ -17,13 +17,26 @@ const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& e
 
 bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                            std::string& err, float* probs, int* n_drafts) {
+    if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || a < 0 || a >= T) {
+        err = "mtp: draft arguments out of range";
+        return false;
+    }
     if (!flush(id, err) || !use_store(id, err)) return false;
     const OnDevice on_device(device_);
     const size_t bytes = (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
-    if (R_rows != window_R_) {   // through a copy: the rows may overlap the ones the graphs read
-        if (rstage_ == nullptr) { err = "mtp: no row staging"; return false; }
-        if (cudaMemcpyAsync(rstage_, R_rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-            cudaMemcpyAsync((void*) window_R_, rstage_, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    if (R_rows != window_R_) {
+        // Kept slot rows are disjoint from the graph input. Other callers can pass an overlapping window slice.
+        const uintptr_t src = reinterpret_cast<uintptr_t>(R_rows);
+        const uintptr_t dst = reinterpret_cast<uintptr_t>(window_R_);
+        if ((src > dst ? src - dst : dst - src) < bytes) {
+            if (rstage_ == nullptr) { err = "mtp: no row staging"; return false; }
+            if (cudaMemcpyAsync(rstage_, R_rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp: staging the window rows failed";
+                return false;
+            }
+            R_rows = rstage_;
+        }
+        if (cudaMemcpyAsync((void*) window_R_, R_rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
             err = "mtp: staging the window rows failed";
             return false;
         }

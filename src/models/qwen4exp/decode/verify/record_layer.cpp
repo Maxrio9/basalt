@@ -53,13 +53,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // already applied it)
     bool pending = l > 0 && !cvec().covers(l - 1);
     if (l == 1 && ple_on) {
+        float* rows = nullptr;
         if (!ple_side) {
             if (v_.lb_ == 1) {
                 if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs);
             } else if (v_.ar_on() || dm) {
                 wait_flag_ge(v_.m_flag_, 1, cs);
             }
-            copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, cs);
+            rows = ple_rows(cs);
         }
         // the rows' write, post-ops, history advance and snapshots in two launches, the value projection on the side
         // stream beside the key's
@@ -73,13 +74,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 if (ple_fork) {
                     cudaEventRecord(v_.ev_fork_, cs);
                     cudaStreamWaitEvent(pside, v_.ev_fork_, 0);
-                    bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                    bf16_gemv_fp32_mmvf_multi(rows, N, ss.ple.w.value_bf16,
                                               v_.z_, N, N, N, n, pside);
                     cudaEventRecord(v_.ev_join_, pside);
                 }
-                ple_key_rows(v_.ple_, n, ss.ple.w, v_.xn_, v_.ple_q8_, cs);
+                ple_key_rows(rows, n, ss.ple.w, v_.xn_, v_.ple_q8_, cs);
                 if (ple_fork) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
-                else bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                else bf16_gemv_fp32_mmvf_multi(rows, N, ss.ple.w.value_bf16,
                                                v_.z_, N, N, N, n, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify PLE multi: ") + e.what();
@@ -165,6 +166,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             mid_ok = mid_chain_supported(ma);
         }
     }
+    const int tap_slot = v_.dflash_tap_ != nullptr ? v_.dflash_tap_slot(l) : -1;
+    float* const tap_dst = tap_slot >= 0 ? (v_.dflash_tap_ + (size_t) tap_slot * v_.max_t_ * N) : nullptr;
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2)
@@ -172,13 +175,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
+            h.mixed_tap = tap_dst;
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
-            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
+            if (read_q8 && is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
                 h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
                                qsa_dec_fused_supported(s) &&
@@ -188,6 +192,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             hc_fused_read(h, cs);
         } else {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            if (tap_dst != nullptr)
+                cudaMemcpyAsync(tap_dst, v_.mixed_, (size_t) n * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         }
     }
     stamp(l, 1);

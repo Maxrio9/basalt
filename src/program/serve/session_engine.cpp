@@ -840,9 +840,10 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
-        if (n_draft_ > 0 && conf_[0] > 1.5f)
+        if (runtime_.o.deterministic_parity || (n_draft_ > 0 && conf_[0] > 1.5f))
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-        const int T = rt_.policy->window(conf_.data(), n_draft_);
+        const int own = rt_.session().own_window(conf_.data(), n_draft_);
+        const int T = own > 0 ? own : rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
     }
     // the context's end, or a position the session changes state at (window_limit)
@@ -862,8 +863,10 @@ public:
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                        : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const int own = rt_.session().own_window(conf_.data(), n_draft_);
+        const basalt::spec::DraftPolicy::Pick pk = (own > 0 || is_tree)
+                                                       ? rt_.policy->choose(T, k, sfx_match)
+                                                       : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;

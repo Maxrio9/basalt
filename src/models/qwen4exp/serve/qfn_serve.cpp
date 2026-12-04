@@ -39,8 +39,44 @@ int QfnEngine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     vis_slot.assign((size_t) std::max(o.batch, 1), SlotVision{});
     commit_open = false;
-    // the real MTP drafts in the batch windows (a draft K/V per slot)
-    batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
+    df2_fixed_win_ = (int) basalt::core::exp_flag("df2_fixed_win", 0.0);
+    df2_measured_ = (int) basalt::core::exp_flag("df2_measured", 0.0);
+    df2_solo_policy_ = (int) basalt::core::exp_flag("df2_solo_policy", 1.0);
+    df2_solo_drafts_ = (int) basalt::core::exp_flag("df2_solo_drafts", 1.0);
+    df2_row_cost_ = basalt::core::exp_flag("df2_row_cost", 0.035);
+    df2_c4_cap_ = (int) basalt::core::exp_flag("df2_c4_cap", 0.0);
+    df2_c8_cap_ = (int) basalt::core::exp_flag("df2_c8_cap", 0.0);
+    if (df2_on) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+        const double def_busy_slots = 8.0;
+#else
+        const double def_busy_slots = 0.0;
+#endif
+        df2_busy_slots_ = (int) std::clamp(basalt::core::exp_flag("df2_busy_slots", def_busy_slots), 0.0, (double) basalt::kernels::kVerifyMaxT);
+        df2_busy_window_ = (int) std::clamp(basalt::core::exp_flag("df2_busy_window", 1), 1.0, (double) S);
+        const basalt::core::OnDevice on0(0);
+        if (cudaStreamCreateWithFlags(&df2_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&df2_tap_done_, cudaEventDisableTiming) != cudaSuccess) {
+            err = std::string("qwen4exp dflash2 stream: ") + cudaGetErrorString(cudaGetLastError());
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+        df2_tap_armed_ = false;
+        const int n_slots = std::max(o.batch, 1);
+        df2_hooks.resize((size_t) n_slots);
+        for (int b = 0; b < n_slots; ++b) {
+            if (!df2_hooks[(size_t) b].init(&df2_w, err)) {
+                basalt::log::error("basalt serve", "%s", err.c_str());
+                return 1;
+            }
+        }
+        if (n_slots > 1 && !df2_batch.init(&df2_w, n_slots, ver.max_t(), err)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+    }
+    // the real MTP / the block drafter / the NVFP4 DFlash 2 engine drafts in the batch windows (a draft K/V per slot)
+    batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on || df2_on) && o.batch > 0;
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;
