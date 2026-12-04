@@ -79,6 +79,8 @@ bool Verifier::dm_init(std::string& err) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_layer_ok(f, peers)) why = "an expert format the kernels do not cover";
     }
+    dm_rows_ = why == nullptr ? std::min(max_t_, rows) : 0;
+    if (dm_rows_ > 0 && exp_flag("host_moe_plan") != 0) why = "host planning requested";
     if (why != nullptr) {
         basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
         if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
@@ -89,7 +91,6 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    dm_rows_ = std::min(max_t_, rows);
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);

@@ -158,9 +158,8 @@ public:
     int max_t() const { return max_t_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
     int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
-    /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
-    /// experts on the host).
-    int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    /// The routing window limit used by batch scheduling (0 when the device-planned tail is unavailable).
+    int dm_rows() const { return dm_rows_; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
