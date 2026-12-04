@@ -403,14 +403,13 @@ bool Qwen4Dflash2Weights::load_from(const std::string& cfg_txt, const std::strin
     d.logit_softcap = (float) softcap;
     d.is_causal = is_causal;
     d.causal = basalt::core::exp_flag("dflash2_causal", is_causal ? 1.0 : 0.0) != 0.0;
-    d.tap_shift = (int) basalt::core::exp_flag("dflash2_shift", 1.0);
     d.tap_mask = 0;
     for (int k = 0; k < kQ4Df2Targets; ++k) {
         int64_t tid = -1;
         if (!tids->arr[(size_t) k].to_i64(tid)) return fail("invalid target_layer_ids element");
-        const int shifted = (int) tid + d.tap_shift;
-        if (shifted < 0 || shifted >= (int) n_target_layers || shifted >= 64)
+        if (tid < 0 || tid >= n_target_layers - 1 || tid >= 63)
             return fail("shifted target_layer_id out of target layer range [0, n_layers)");
+        const int shifted = (int) tid + 1;
         d.raw_target_ids.push_back((int) tid);
         d.tap_layers.push_back(shifted);
         d.tap_mask |= (1ull << shifted);
@@ -589,9 +588,9 @@ bool Qwen4Dflash2Weights::load_from(const std::string& cfg_txt, const std::strin
     head_rows_ = ((int64_t) n_vocab_ + 127) / 128 * 128;
     basalt::log::info(
         "basalt generate",
-        "drafter: DFlash 2, %d %s sliding-window layers (window %d, causal=%d, shift=%+d) reading target layers "
+        "drafter: DFlash 2, %d %s sliding-window layers (window %d, causal=%d) reading target layers "
         "[%d,%d,%d,%d,%d], %.2f MiB weights loaded",
-        d.n_layers, d.causal ? "causal" : "non-causal", d.window, d.causal ? 1 : 0, d.tap_shift,
+        d.n_layers, d.causal ? "causal" : "non-causal", d.window, d.causal ? 1 : 0,
         d.tap_layers[0], d.tap_layers[1], d.tap_layers[2], d.tap_layers[3], d.tap_layers[4],
         (double) bytes_ / (double) (1ull << 20));
     return true;

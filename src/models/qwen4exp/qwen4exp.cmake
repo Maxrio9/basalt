@@ -53,7 +53,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
-  src/models/qwen4exp/kernels/dflash2_tap.cu
   src/models/qwen4exp/kernels/dflash2_q4.cu)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)
 

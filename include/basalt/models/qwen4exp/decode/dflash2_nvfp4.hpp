@@ -43,7 +43,6 @@ struct Dflash2Geo {
     float logit_softcap = 0.0f;
     bool is_causal = true;
     bool causal = true;
-    int tap_shift = 1;
     std::vector<int> raw_target_ids;
     std::vector<int> tap_layers;   // 5 target layer indices (e.g. 20, 24, 28, 32, 36)
     uint64_t tap_mask = 0;         // bitmask of tap_layers
