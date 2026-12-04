@@ -30,18 +30,24 @@
 namespace basalt::kernels {
 namespace {
 
-// the widths: Flash-Next's, or another shape's where a translation unit defines them before including this file
-// (hc_fused_a3b.cu); the router part stays Flash-Next's (512 experts, top-10) and runs for that shape only
+// the widths and router geometry: Flash-Next's, or another shape's where a translation unit defines them before
+// including this file (hc_fused_a3b.cu)
 #ifndef HC_FUSED_N
 #define HC_FUSED_N 2560
 #define HC_FUSED_LR 320
 #endif
+#ifndef HC_FUSED_NE
+#define HC_FUSED_NE 512
+#define HC_FUSED_KT 10
+#endif
 constexpr int N = HC_FUSED_N;        // n_embd
 constexpr int HC = 4;                // streams
-constexpr int D = N * HC;            // 10240 at Flash-Next's width
+constexpr int D = N * HC;            // 10240 at Flash-Next's width, 8192 at kA3b's
 constexpr int LR = HC_FUSED_LR;      // hc_lr
-constexpr int NE = 512;              // experts
-constexpr int KT = 10;               // routed per token
+constexpr int NE = HC_FUSED_NE;      // experts (512 Flash-Next, 256 kA3b)
+constexpr int KT = HC_FUSED_KT;      // routed per token (10 Flash-Next, 8 kA3b)
+constexpr int PER_LANE = NE / 32;    // experts per warp lane in hc_top10 (16 Flash-Next, 8 kA3b)
+static_assert(NE % 32 == 0 && PER_LANE > 0 && PER_LANE <= 32 && KT > 0 && KT <= 32, "router warp geometry");
 constexpr int MAXT = 8;              // tokens of one read (a tile)
 constexpr int kHcMaxWindow = 64;     // tokens of a window the read tiles
 constexpr int THREADS = 256;
@@ -69,8 +75,8 @@ constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squar
 static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
-static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * 512 + 20) * 4 <= SMEM,
-              "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
+static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + D + 3 * (2 * NE + 2 * KT) * 4 <= SMEM,
+              "an 8-bit mma up slice of 32 columns with its B fragments and the top-k dry run");
 
 // One q8_1 block (iq_kernels.cu's block_q8_1) and its q8_1_store: lane i holds value i of block ib.
 struct HcQ81 {
@@ -779,7 +785,8 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
                                bool sh) {
     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
-    constexpr int PAIRS = N / 2 / THREADS;   // 5
+    constexpr int PAIRS = N / 2 / THREADS;   // 5 (2560) or 4 (2048)
+    static_assert(N == 2 * THREADS * PAIRS, "router row pair stride");
     constexpr int TG = T < 4 ? T : 4;        // tokens per pass
     constexpr int NV = RMAX * TG;            // values per lane per pass (28 at most: two rounds of 16)
     constexpr int ROUNDS = (NV + 15) / 16;
@@ -850,39 +857,40 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
     }
 }
 
-// native_router.cu `route` for token k, on one warp, selecting by candidates instead of ten argmax passes.  The ten
-// passes pick, in order, the largest p with ties to the lower expert - a total order - so the same ten come out of:
-// theta = the 10th largest of the 32 lane maxima (every expert of the top ten is at least theta), then every expert
-// at least theta ranked by counting.  `cand` is shared memory for 2 * 512 + 2 * 10 words.
+// native_router.cu `route` for token k, on one warp, selecting by candidates instead of KT argmax passes.  The KT
+// passes pick, in order, the largest p with ties to the lower expert - a total order - so the same KT come out of:
+// theta = the KT-th largest of the 32 lane maxima (every expert of the top KT is at least theta), then every expert
+// at least theta ranked by counting.  `cand` is shared memory for 2 * NE + 2 * KT words.
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
 template <bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
-                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
-    float values[16];
+                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag,
+                         bool norm_topk) {
+    float values[PER_LANE];
     if (tg != nullptr) {
-        unsigned long long w[16];
+        unsigned long long w[PER_LANE];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
+        for (int i = 0; i < PER_LANE; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
         tagged_settle(w, tag, [&](int i) { return tg + lane + i * 32; });
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __uint_as_float((unsigned) w[i]);
+        for (int i = 0; i < PER_LANE; ++i) values[i] = __uint_as_float((unsigned) w[i]);
     } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+        for (int i = 0; i < PER_LANE; ++i) values[i] = __ldcg(logits + lane + i * 32);
     }
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max_ftz(maximum, values[i]);
+    for (int i = 0; i < PER_LANE; ++i) maximum = max_ftz(maximum, values[i]);
     maximum = warp_max_ftz(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < PER_LANE; ++i) {
         values[i] = expf_fast(sub_ftz(values[i], maximum));
         sum = add_ftz(sum, values[i]);
     }
     const float reciprocal = rcp_ftz(warp_sum_ftz(sum));
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < PER_LANE; ++i) {
         values[i] = mul_ftz(values[i], reciprocal);
         if (isnan(values[i])) values[i] = -FLT_MAX;
     }
@@ -893,9 +901,9 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     float bv = values[0];
     int be = lane;
 #pragma unroll
-    for (int i = 1; i < 16; ++i)
+    for (int i = 1; i < PER_LANE; ++i)
         if (values[i] > bv) { bv = values[i]; be = lane + 32 * i; }
-    // theta: the lane maximum with exactly nine lane maxima before it
+    // theta: the lane maximum with exactly KT - 1 lane maxima before it
     int rank = 0;
 #pragma unroll
     for (int m = 0; m < 32; ++m) {
@@ -910,7 +918,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
     unsigned mine = 0;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < PER_LANE; ++i)
         if (!before(tv, te, values[i], lane + 32 * i)) mine |= 1u << i;
     const int cnt = __popc(mine);
     int off = cnt;
@@ -922,7 +930,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     const int total = __shfl_sync(0xffffffffu, off, 31);
     off -= cnt;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < PER_LANE; ++i)
         if (mine >> i & 1u) {
             cand[2 * off] = __float_as_uint(values[i]);
             cand[2 * off + 1] = (uint32_t) (lane + 32 * i);
@@ -930,7 +938,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
         }
     __syncwarp();
     stamp<DBG>(dbg, b, 13, lane);
-    // rank every candidate; ranks 0..9 are the selection in order
+    // rank every candidate; ranks 0..KT-1 are the selection in order
     float* top_v = reinterpret_cast<float*>(cand + 2 * NE);
     int* top_e = reinterpret_cast<int*>(cand + 2 * NE + KT);
     for (int c = lane; c < total; c += 32) {
@@ -953,16 +961,16 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     const float inverse_selected_sum = rcp_ftz(selected_sum);
     if (lane < KT) {
         ids[lane] = sel_e;
-        weights[lane] = mul_ftz(selected, inverse_selected_sum);
+        weights[lane] = norm_topk ? mul_ftz(selected, inverse_selected_sum) : selected;
     }
 }
 
-// One copy of the top-10's code for the item and its dry run, so the dry run loads the code the item runs.
+// One copy of the top-k's code for the item and its dry run, so the dry run loads the code the item runs.
 template <bool DBG>
 __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                                            unsigned long long* dbg, int b, const unsigned long long* tg,
-                                           unsigned tag) {
-    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
+                                           unsigned tag, bool norm_topk) {
+    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag, norm_topk);
 }
 
 // ---------------------------------------------------------------- the kernel
@@ -1088,7 +1096,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 if (warp >= 1 && warp <= 3)
                     hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
                                        L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
+                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr,
+                                       0, a.norm_topk);
                 __syncthreads();
             }
             stamp<DBG>(dbg, b, 8, tid);
@@ -1096,7 +1105,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + k * CAND_WORDS;
             if (k < T)
                 hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
-                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
+                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag, a.norm_topk);
             if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
             __syncthreads();
             stamp<DBG>(dbg, b, 6, tid);
@@ -1586,12 +1595,6 @@ void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
 void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
 #ifdef HC_FUSED_DISPATCH
     if (a.n_embd == 2048) return hc_fused_read_a3b(a, stream);   // the 2048-wide shape's own build of this read
-#endif
-#ifdef HC_FUSED_VARIANT
-    if (a.w_router != nullptr) {
-        basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
-        std::exit(1);
-    }
 #endif
     if (a.n_embd != N) {
         basalt::log::error("basalt", "hc_fused_read: built for width %d, called at %d", N, a.n_embd);

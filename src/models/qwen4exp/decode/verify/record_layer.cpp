@@ -129,7 +129,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
+    const bool router_hc =
+        router_multi && (basalt::models::qwen4exp::shape_is_flash() ? NE == 512 && K == 10 : NE == 256 && K == 8);   // the fused hc read's router is built for 512/10 (Flash-Next) and 256/8 (kA3b)
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -264,6 +265,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (router_hc) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
+                h.norm_topk = g.norm_topk;
                 if (glue_on) {   // the ring's block starts with the read and follows its counts
                     h.xq = v_.nat_xq_;
                     h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);

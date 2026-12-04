@@ -26,7 +26,7 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
-    int n_embd = 2560;                  ///< the width: Flash-Next's, or 2048 (hc_lr 256, no router)
+    int n_embd = 2560;                  ///< the width: Flash-Next's (2560, hc_lr 320, 512 experts, top-10), or 2048 (hc_lr 256, 256 experts, top-8)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
@@ -43,10 +43,11 @@ struct HcFusedArgs {
     float* mixed = nullptr;             ///< [T][n_embd]
     float* mixed_tap = nullptr;         ///< optional [T][n_embd] mirror written beside `mixed` (zero extra barrier)
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
-    float* logits = nullptr;            ///< [T][512]
-    int32_t* ids = nullptr;             ///< [T][10]
-    float* weights = nullptr;           ///< [T][10]
+    const uint16_t* w_router = nullptr; ///< bf16 [n_expert][n_embd], or null (no router)
+    float* logits = nullptr;            ///< [T][n_expert]
+    int32_t* ids = nullptr;             ///< [T][k_used]
+    float* weights = nullptr;           ///< [T][k_used]
+    bool norm_topk = true;              ///< renormalise selected top-k softmax weights to sum to one
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a
     /// router by the up slices
     void* xq = nullptr;

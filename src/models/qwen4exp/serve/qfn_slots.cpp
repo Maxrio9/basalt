@@ -32,6 +32,11 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
+    if (bslot_ss.empty()) {
+        // Solo/deterministic parity: settle any async post-verify commit before zeroing ss on main_cs.
+        if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+        if (mtp_on && !mtp.idle(e)) return false;
+    }
     if (!mrope_host.empty() && !vis_set(b, {}, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {

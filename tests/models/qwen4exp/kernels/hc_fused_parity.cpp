@@ -10,6 +10,7 @@
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -56,7 +57,8 @@ int main(int argc, char** argv) {
     std::string block_list = "2:4,2:100,2:165,6:4,6:100,8:169";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--tol") tol = true;
+        if (a == "--a3b") basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+        else if (a == "--tol") tol = true;
         else if (a == "--stamp-reps" && i + 1 < argc) stamp_reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--rot" && i + 1 < argc) rot = std::max(0, std::atoi(argv[++i]));
         else if (a == "--rotpad" && i + 1 < argc) rotpad = std::atoi(argv[++i]);
@@ -72,7 +74,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     K::fused_gr_check();
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
+    const auto& shape = basalt::models::qwen4exp::active_shape();
+    const bool a3b = shape == basalt::models::qwen4exp::kA3b;
+    const int N = shape.embd, HC = 4, D = N * HC, LR = shape.lr, NE = a3b ? 256 : 512, KT = a3b ? 8 : 10, TM = 8;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -85,7 +89,7 @@ int main(int argc, char** argv) {
     for (auto& x : wi) x = bf16(0.02f * nd(rng));
     for (auto& x : wr) x = bf16(0.05f * nd(rng));
     // a few exact ties in the router rows: two experts with the same weights
-    std::memcpy(wr.data() + (size_t) 77 * N, wr.data() + (size_t) 300 * N, (size_t) N * 2);
+    std::memcpy(wr.data() + (size_t) 77 * N, wr.data() + (size_t) (a3b ? 200 : 300) * N, (size_t) N * 2);
 
     struct Out {
         float *R, *xn, *lo, *rs, *io, *mix, *logits, *w;
@@ -195,12 +199,12 @@ int main(int argc, char** argv) {
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
-                K::native_router_multi(x.logits, x.ids, x.w, T, 512, 10, s);
+                K::native_router_multi(x.logits, x.ids, x.w, T, NE, KT, s);
             }
         } else {
             K::HcFusedArgs a;
             const WSet w = wcur >= 0 ? ws[wcur] : WSet{dwd, dwu, dwi, dwr};
-            a.T = T; a.R = x.R; a.R_out = x.R; a.apply = apply; a.bo_prev = dbo; a.inj_prev = dinj;
+            a.T = T; a.n_embd = N; a.R = x.R; a.R_out = x.R; a.apply = apply; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = w.wd; a.w_up = w.wu; a.w_inject = inject ? w.wi : nullptr;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
             if (router) { a.w_router = w.wr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; }
@@ -406,7 +410,7 @@ int main(int argc, char** argv) {
                 reset(1);
                 Out& x = o[1];
                 K::HcFusedArgs a;
-                a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
+                a.T = T; a.n_embd = N; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
                 a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
                 a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
                 a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; a.xq = xqd;
@@ -445,12 +449,201 @@ int main(int argc, char** argv) {
         cudaFree(dpc);
     }
 
+    // bitwise router parity on hc_fused_read's own mixed output across norm_topk = {false, true}
+    {
+        float *ref_lg = nullptr, *ref_w = nullptr;
+        int32_t* ref_ids = nullptr;
+        cudaMalloc((void**) &ref_lg, (size_t) TM * NE * 4);
+        cudaMalloc((void**) &ref_w, (size_t) TM * KT * 4);
+        cudaMalloc((void**) &ref_ids, (size_t) TM * KT * 4);
+        int rt_bad = 0;
+        for (int T = t_lo; T <= t_hi; ++T) {
+            for (int norm_tk = 0; norm_tk < 2; ++norm_tk) {
+                reset(1);
+                Out& x = o[1];
+                K::HcFusedArgs a;
+                a.T = T; a.n_embd = N; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
+                a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
+                a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
+                a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w;
+                a.norm_topk = norm_tk != 0;
+                {
+                    K::PdlScope ps(true);
+                    K::hc_fused_read(a, s);
+                }
+                K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, ref_lg, NE, N, NE, T, s);
+                K::native_router_multi(ref_lg, ref_ids, ref_w, T, NE, KT, s, norm_tk != 0);
+                if (cudaStreamSynchronize(s) != cudaSuccess) {
+                    std::printf("router bitwise check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                    return 1;
+                }
+                const size_t n_lg = (size_t) T * NE, n_tk = (size_t) T * KT;
+                std::vector<float> flg(n_lg), rlg(n_lg), fw(n_tk), rw(n_tk);
+                std::vector<int32_t> fid(n_tk), rid(n_tk);
+                cudaMemcpy(flg.data(), x.logits, n_lg * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rlg.data(), ref_lg, n_lg * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(fw.data(), x.w, n_tk * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rw.data(), ref_w, n_tk * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(fid.data(), x.ids, n_tk * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rid.data(), ref_ids, n_tk * 4, cudaMemcpyDeviceToHost);
+                const bool bad = std::memcmp(flg.data(), rlg.data(), n_lg * 4) != 0 ||
+                                 std::memcmp(fid.data(), rid.data(), n_tk * 4) != 0 ||
+                                 std::memcmp(fw.data(), rw.data(), n_tk * 4) != 0;
+                if (bad) ++rt_bad;
+            }
+        }
+        std::printf("hc_fused_parity: %d cases where fused router logits/ids/weights differ bitwise (must be 0)\n", rt_bad);
+        failures += rt_bad ? 1 : 0;
+        cudaFree(ref_lg);
+        cudaFree(ref_w);
+        cudaFree(ref_ids);
+    }
+
+    // non-router read (HC0 / head) with inline q8_1 quantization and mixed_tap mirror:
+    // mixed_tap equals mixed bitwise, and xq equals native_quantize_q8_1(mixed) bitwise across T = t_lo..t_hi
+    {
+        const size_t qb = K::native_q8_1_bytes(N, TM);
+        float* dtap = nullptr;
+        void *dxq_nr = nullptr, *dxq_ref = nullptr;
+        cudaMalloc((void**) &dtap, (size_t) TM * N * 4);
+        cudaMalloc(&dxq_nr, qb);
+        cudaMalloc(&dxq_ref, qb);
+        int nr_bad = 0;
+        for (int T = t_lo; T <= t_hi; ++T) {
+            for (int apply = 0; apply < 2; ++apply) {
+                reset(1);
+                cudaMemset(dtap, 0xee, (size_t) TM * N * 4);
+                cudaMemset(dxq_nr, 0xee, qb);
+                cudaMemset(dxq_ref, 0xdd, qb);
+                Out& x = o[1];
+                K::HcFusedArgs a;
+                a.T = T; a.n_embd = N; a.R = x.R; a.R_out = x.R; a.apply = apply != 0; a.bo_prev = dbo; a.inj_prev = dinj;
+                a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
+                a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.mixed_tap = dtap; a.xn = x.xn;
+                a.xq = dxq_nr;
+                {
+                    K::PdlScope ps(true);
+                    K::hc_fused_read(a, s);
+                }
+                K::native_quantize_q8_1(x.mix, dxq_ref, N, T, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) {
+                    std::printf("non-router xq/mixed_tap read failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                    return 1;
+                }
+                std::vector<float> hmix((size_t) T * N), htap((size_t) T * N);
+                cudaMemcpy(hmix.data(), x.mix, hmix.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(htap.data(), dtap, htap.size() * 4, cudaMemcpyDeviceToHost);
+                const size_t qn_bytes = K::native_q8_1_bytes(N, T);
+                std::vector<uint8_t> qnr(qn_bytes), qrf(qn_bytes);
+                cudaMemcpy(qnr.data(), dxq_nr, qn_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(qrf.data(), dxq_ref, qn_bytes, cudaMemcpyDeviceToHost);
+                const bool tap_bad = std::memcmp(hmix.data(), htap.data(), hmix.size() * 4) != 0;
+                const bool xq_bad = std::memcmp(qnr.data(), qrf.data(), qn_bytes) != 0;
+                if (tap_bad || xq_bad) {
+                    std::printf("T %d apply %d: non-router mixed_tap %s, xq vs native_quantize_q8_1 %s\n",
+                                T, apply, tap_bad ? "DIFFERS" : "same", xq_bad ? "DIFFERS" : "same");
+                    ++nr_bad;
+                }
+            }
+        }
+        std::printf("hc_fused_parity: %d cases where non-router mixed_tap or inline xq differ (must be 0)\n", nr_bad);
+        failures += nr_bad ? 1 : 0;
+        cudaFree(dtap);
+        cudaFree(dxq_nr);
+        cudaFree(dxq_ref);
+    }
+
+    // wide-window (TW = 16 > MAXT) side-by-side multi-tile read with router against two separate MAXT = 8 tiles
+    {
+        constexpr int TW = 16;
+        std::vector<float> Rw((size_t) TW * D), bow((size_t) TW * N), injw((size_t) TW * HC);
+        for (int t = 0; t < TW; ++t) {
+            const int src = (t * 3 + 1) % TM;
+            std::memcpy(&Rw[(size_t) t * D], &R[(size_t) src * D], (size_t) D * 4);
+            std::memcpy(&bow[(size_t) t * N], &bo[(size_t) src * N], (size_t) N * 4);
+            std::memcpy(&injw[(size_t) t * HC], &inj[(size_t) src * HC], (size_t) HC * 4);
+        }
+        float *w_bo = nullptr, *w_inj = nullptr;
+        cudaMalloc((void**) &w_bo, bow.size() * 4);
+        cudaMalloc((void**) &w_inj, injw.size() * 4);
+        cudaMemcpy(w_bo, bow.data(), bow.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(w_inj, injw.data(), injw.size() * 4, cudaMemcpyHostToDevice);
+        struct WOut {
+            float *R, *xn, *lo, *rs, *io, *mix, *logits, *w;
+            int32_t* ids;
+        } wo[2]{};
+        for (int f = 0; f < 2; ++f) {
+            cudaMalloc((void**) &wo[f].R, (size_t) TW * D * 4);
+            cudaMalloc((void**) &wo[f].xn, (size_t) TW * D * 4);
+            cudaMalloc((void**) &wo[f].lo, (size_t) TW * LR * 4);
+            cudaMalloc((void**) &wo[f].rs, (size_t) TW * HC * 4);
+            cudaMalloc((void**) &wo[f].io, (size_t) TW * HC * 4);
+            cudaMalloc((void**) &wo[f].mix, (size_t) TW * N * 4);
+            cudaMalloc((void**) &wo[f].logits, (size_t) TW * NE * 4);
+            cudaMalloc((void**) &wo[f].w, (size_t) TW * KT * 4);
+            cudaMalloc((void**) &wo[f].ids, (size_t) TW * KT * 4);
+            cudaMemcpy(wo[f].R, Rw.data(), Rw.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemset(wo[f].lo, 0xff, (size_t) TW * LR * 4);
+            cudaMemset(wo[f].rs, 0xff, (size_t) TW * HC * 4);
+            cudaMemset(wo[f].io, 0xff, (size_t) TW * HC * 4);
+            cudaMemset(wo[f].mix, 0xff, (size_t) TW * N * 4);
+            cudaMemset(wo[f].logits, 0xff, (size_t) TW * NE * 4);
+            cudaMemset(wo[f].w, 0xff, (size_t) TW * KT * 4);
+            cudaMemset(wo[f].ids, 0xff, (size_t) TW * KT * 4);
+        }
+        auto mk_wargs = [&](const WOut& x, int t0, int n) {
+            K::HcFusedArgs a;
+            a.T = n; a.n_embd = N;
+            a.R = x.R + (size_t) t0 * D; a.R_out = x.R + (size_t) t0 * D; a.apply = true;
+            a.bo_prev = w_bo + (size_t) t0 * N; a.inj_prev = w_inj + (size_t) t0 * HC;
+            a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
+            a.lo = x.lo + (size_t) t0 * LR; a.rs = x.rs + (size_t) t0 * HC; a.inject_out = x.io + (size_t) t0 * HC;
+            a.mixed = x.mix + (size_t) t0 * N; a.xn = x.xn + (size_t) t0 * D;
+            a.w_router = dwr; a.logits = x.logits + (size_t) t0 * NE;
+            a.ids = x.ids + (size_t) t0 * KT; a.weights = x.w + (size_t) t0 * KT;
+            return a;
+        };
+        {
+            K::PdlScope ps(true);
+            K::hc_fused_read(mk_wargs(wo[0], 0, TM), s);
+            K::hc_fused_read(mk_wargs(wo[0], TM, TW - TM), s);
+            K::hc_fused_read(mk_wargs(wo[1], 0, TW), s);
+        }
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            std::printf("wide-window read failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        int wide_bad = 0;
+        auto cmp_buf = [&](const void* d0, const void* d1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            cudaMemcpy(h0.data(), d0, bytes, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), d1, bytes, cudaMemcpyDeviceToHost);
+            if (std::memcmp(h0.data(), h1.data(), bytes) != 0) ++wide_bad;
+        };
+        cmp_buf(wo[0].R, wo[1].R, (size_t) TW * D * 4);
+        cmp_buf(wo[0].lo, wo[1].lo, (size_t) TW * LR * 4);
+        cmp_buf(wo[0].rs, wo[1].rs, (size_t) TW * HC * 4);
+        cmp_buf(wo[0].io, wo[1].io, (size_t) TW * HC * 4);
+        cmp_buf(wo[0].mix, wo[1].mix, (size_t) TW * N * 4);
+        cmp_buf(wo[0].logits, wo[1].logits, (size_t) TW * NE * 4);
+        cmp_buf(wo[0].w, wo[1].w, (size_t) TW * KT * 4);
+        cmp_buf(wo[0].ids, wo[1].ids, (size_t) TW * KT * 4);
+        std::printf("hc_fused_parity: %d buffers differ in TW=%d wide-window side-by-side read (must be 0)\n", wide_bad, TW);
+        failures += wide_bad ? 1 : 0;
+        cudaFree(w_bo);
+        cudaFree(w_inj);
+        for (int f = 0; f < 2; ++f)
+            for (void* p : {(void*) wo[f].R, (void*) wo[f].xn, (void*) wo[f].lo, (void*) wo[f].rs,
+                            (void*) wo[f].io, (void*) wo[f].mix, (void*) wo[f].logits, (void*) wo[f].w, (void*) wo[f].ids})
+                cudaFree(p);
+    }
+
     // a read that also gives the shared expert its gate and q8_1 rows: every other output is the plain read's, xq_sh is
     // native_quantize_q8_1's bytes, and the shared expert's projections from them (shared_expert_multi_rows, gate and
     // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
     // (random Q6_K gate/up and Q8_0 down at the model's shapes, a random bf16 gate-input row)
     {
-        const int FF = 640;
+        const int FF = shape.ff;
         std::mt19937 wr8(23);
         auto sane_half = [&]() {   // a normal fp16 in +-[2^-10, 2^-5)
             const uint32_t r = wr8();
@@ -502,7 +695,7 @@ int main(int argc, char** argv) {
             cudaMemset(dgs, 0xee, TM * 4);
             Out& x = o[1];
             K::HcFusedArgs a;
-            a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
+            a.T = T; a.n_embd = N; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
             a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; a.xq = dxq;

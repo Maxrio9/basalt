@@ -44,6 +44,16 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
              int64_t tokens, float* dst, int64_t ld, bool add, void* stream);
 
+struct MatOut {
+    const void* w;
+    const float* w_scale;
+    int64_t rows;
+    float* dst;
+    int64_t ld;
+};
+/// Fused three-matrix FP32 product sharing one quantized activation tensor across matrices (e.g. batched Q/K/V).
+void product3(const MatOut (&mats)[3], int64_t K, const void* act, const float* gs, int64_t tokens, void* stream);
+
 /// product's Store into a BF16 dst (rounded once).
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream);

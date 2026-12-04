@@ -259,10 +259,114 @@ int main(int argc, char** argv) {
                     gs3_h == gs4_h;
         std::printf("fp4 dense swiglu amax + quantize_amax: %s\n", amax_same ? "bitwise quantize's" : "DIFFER");
     }
+    bool small_m_same = true;
+    {
+        const Planes wp1 = make_planes(256, K, rng), wp2 = make_planes(128, K, rng);
+        uint8_t *dwp1 = dev_copy(wp1.bytes), *dwp2 = dev_copy(wp2.bytes);
+        std::vector<uint16_t> res_bf((size_t) T * R);
+        for (size_t i = 0; i < res_bf.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &res[i], 4);
+            res_bf[i] = (uint16_t) (u >> 16);
+        }
+        constexpr int64_t kMaxTs = 300;
+        float *yp1_ref = nullptr, *yp2_ref = nullptr, *amax_ref = nullptr;
+        uint16_t *ybf_ref = nullptr, *yabf_ref = nullptr, *ysw_ref = nullptr;
+        ck(cudaMalloc(&yp1_ref, (size_t) T * 256 * 4), "malloc yp1_ref");
+        ck(cudaMalloc(&yp2_ref, (size_t) T * 128 * 4), "malloc yp2_ref");
+        ck(cudaMalloc(&ybf_ref, (size_t) T * R * 2), "malloc ybf_ref");
+        yabf_ref = dev_copy(res_bf);
+        ck(cudaMalloc(&ysw_ref, (size_t) T * R * 2), "malloc ysw_ref");
+        ck(cudaMalloc(&amax_ref, (size_t) T * 4), "malloc amax_ref");
+        fd::quantize(dx, T, K, K, act, gs, nullptr);
+        fd::product(dwp1, dsc + 1, 256, K, act, gs, T, yp1_ref, 256, false, nullptr);
+        fd::product(dwp2, dsc, 128, K, act, gs, T, yp2_ref, 128, false, nullptr);
+        fd::product_bf16(dwg, dsc, R, K, act, gs, T, ybf_ref, R, nullptr);
+        fd::product_add_bf16(dwg, dsc, R, K, act, gs, T, yabf_ref, R, nullptr);
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, ysw_ref, R, nullptr, amax_ref);
+        ck(cudaDeviceSynchronize(), "sync kBT=256 ref");
+        const auto href_p1 = host_copy(yp1_ref, (size_t) T * 256);
+        const auto href_p2 = host_copy(yp2_ref, (size_t) T * 128);
+        const auto href_bf = host_copy(ybf_ref, (size_t) T * R);
+        const auto href_abf = host_copy(yabf_ref, (size_t) T * R);
+        const auto href_sw = host_copy(ysw_ref, (size_t) T * R);
+        const auto href_amax = host_copy(amax_ref, (size_t) T);
+        cudaFree(yp1_ref);
+        cudaFree(yp2_ref);
+        cudaFree(ybf_ref);
+        cudaFree(yabf_ref);
+        cudaFree(ysw_ref);
+        cudaFree(amax_ref);
+
+        float *ya = nullptr, *yadd = nullptr, *amax_s = nullptr, *yp0 = nullptr, *yp1 = nullptr, *yp2 = nullptr;
+        uint16_t *ybf = nullptr, *yabf = nullptr, *ysw = nullptr;
+        ck(cudaMalloc(&ya, kMaxTs * (size_t) R * 4), "malloc small_m ya");
+        ck(cudaMalloc(&yadd, kMaxTs * (size_t) R * 4), "malloc small_m yadd");
+        ck(cudaMalloc(&ybf, kMaxTs * (size_t) R * 2), "malloc small_m ybf");
+        ck(cudaMalloc(&yabf, kMaxTs * (size_t) R * 2), "malloc small_m yabf");
+        ck(cudaMalloc(&ysw, kMaxTs * (size_t) R * 2), "malloc small_m ysw");
+        ck(cudaMalloc(&amax_s, kMaxTs * 4), "malloc small_m amax");
+        ck(cudaMalloc(&yp0, kMaxTs * (size_t) R * 4), "malloc small_m yp0");
+        ck(cudaMalloc(&yp1, kMaxTs * (size_t) 256 * 4), "malloc small_m yp1");
+        ck(cudaMalloc(&yp2, kMaxTs * (size_t) 128 * 4), "malloc small_m yp2");
+        auto check_eq = [&](int64_t ts, const char* what, const void* ref, const void* got, size_t nbytes) {
+            if (std::memcmp(ref, got, nbytes) != 0) {
+                std::printf("fp4 dense small-M ts=%lld %s DIFFERS from kBT=256\n", (long long) ts, what);
+                small_m_same = false;
+            }
+        };
+        for (int64_t ts : {int64_t{8}, int64_t{16}, int64_t{48}, int64_t{64}, kMaxTs}) {
+            ck(cudaMemcpy(yadd, res.data(), (size_t) ts * R * 4, cudaMemcpyHostToDevice), "memcpy res small_m");
+            ck(cudaMemcpy(yabf, res_bf.data(), (size_t) ts * R * 2, cudaMemcpyHostToDevice), "memcpy res_bf small_m");
+            fd::quantize(dx, ts, K, K, act, gs, nullptr);
+            fd::product(dwg, dsc, R, K, act, gs, ts, ya, R, false, nullptr);
+            fd::product(dwg, dsc, R, K, act, gs, ts, yadd, R, true, nullptr);
+            fd::product_bf16(dwg, dsc, R, K, act, gs, ts, ybf, R, nullptr);
+            fd::product_add_bf16(dwg, dsc, R, K, act, gs, ts, yabf, R, nullptr);
+            fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, ts, ysw, R, nullptr, amax_s);
+            const fd::MatOut mats[3] = {
+                {dwg, dsc, R, yp0, R},
+                {dwp1, dsc + 1, 256, yp1, 256},
+                {dwp2, dsc, 128, yp2, 128},
+            };
+            fd::product3(mats, K, act, gs, ts, nullptr);
+            ck(cudaDeviceSynchronize(), "sync small_m");
+            const auto hya = host_copy(ya, (size_t) ts * R);
+            const auto hyadd = host_copy(yadd, (size_t) ts * R);
+            const auto hybf = host_copy(ybf, (size_t) ts * R);
+            const auto hyabf = host_copy(yabf, (size_t) ts * R);
+            const auto hysw = host_copy(ysw, (size_t) ts * R);
+            const auto hamax = host_copy(amax_s, (size_t) ts);
+            const auto hyp0 = host_copy(yp0, (size_t) ts * R);
+            const auto hyp1 = host_copy(yp1, (size_t) ts * 256);
+            const auto hyp2 = host_copy(yp2, (size_t) ts * 128);
+            check_eq(ts, "product", hy.data(), hya.data(), (size_t) ts * R * 4);
+            check_eq(ts, "product_add", hres.data(), hyadd.data(), (size_t) ts * R * 4);
+            check_eq(ts, "product_bf16", href_bf.data(), hybf.data(), (size_t) ts * R * 2);
+            check_eq(ts, "product_add_bf16", href_abf.data(), hyabf.data(), (size_t) ts * R * 2);
+            check_eq(ts, "swiglu", href_sw.data(), hysw.data(), (size_t) ts * R * 2);
+            check_eq(ts, "swiglu_amax", href_amax.data(), hamax.data(), (size_t) ts * 4);
+            check_eq(ts, "product3[0]", hy.data(), hyp0.data(), (size_t) ts * R * 4);
+            check_eq(ts, "product3[1]", href_p1.data(), hyp1.data(), (size_t) ts * 256 * 4);
+            check_eq(ts, "product3[2]", href_p2.data(), hyp2.data(), (size_t) ts * 128 * 4);
+        }
+        cudaFree(dwp1);
+        cudaFree(dwp2);
+        cudaFree(ya);
+        cudaFree(yadd);
+        cudaFree(ybf);
+        cudaFree(yabf);
+        cudaFree(ysw);
+        cudaFree(amax_s);
+        cudaFree(yp0);
+        cudaFree(yp1);
+        cudaFree(yp2);
+        std::printf("fp4 dense small-M (8/16/48/64/300) + product3 bitwise matches kBT=256: %s\n", small_m_same ? "yes" : "NO");
+    }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;
     const bool cuda_ok = cudaGetLastError() == cudaSuccess;
-    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same;
+    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same && small_m_same;
     std::printf("fp4 dense tma [%lld x %lld] x %lld tokens: plain max err %.3g, add %.3g, swiglu %.3g (x sum|wx|), quantizer %.3g; "
                 "rows bitwise at 1, 1000, 1100 tokens: %s%s\n",
                 (long long) R, (long long) K, (long long) T, worst_plain, worst_add, worst_sw, worst_q,
