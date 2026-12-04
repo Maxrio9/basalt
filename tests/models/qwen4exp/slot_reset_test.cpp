@@ -51,5 +51,23 @@ int main() {
     if (!check(!reset_slot_state(slot, &solo_view, [] { return false; }, clear) && gdn == 99,
                "a failed drain must leave the slot intact"))
         return 1;
+
+    // Solo reuse after an already-drained request (e.g. post-kv_release before prefill_chunk(r.pos == 0)):
+    // slot_read calls solo_leave(), which copies solo_view's PLE window back into slot.
+    // reset_slot_state must clear solo_view's PLE window so solo_leave() cannot re-inject stale tokens.
+    gdn = 0;
+    pending = false;
+    slot = {&gdn, {101, 102}, 103};
+    solo_view = {&gdn, {201, 202}, 203};
+    if (!check(reset_slot_state(slot, &solo_view, drain, clear) && empty_window(slot) && empty_window(solo_view),
+               "already-drained solo reset must clear both slot and bound view PLE windows"))
+        return 1;
+    // Simulate solo_leave() copying bound view's PLE window back into slot before make_view/Prefill::Run.
+    slot.ple_prev[0] = solo_view.ple_prev[0];
+    slot.ple_prev[1] = solo_view.ple_prev[1];
+    slot.ple_token = solo_view.ple_token;
+    if (!check(empty_window(slot),
+               "solo_leave after zero_slot must preserve an empty PLE window for the next prompt"))
+        return 1;
     return 0;
 }
