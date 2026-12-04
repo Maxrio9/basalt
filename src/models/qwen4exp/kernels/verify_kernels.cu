@@ -1027,6 +1027,16 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
         else
             launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_embd == 32 * 8 * 8) {   // rows of 2048 take the unrolled kernel (the same bits)
+        if (n_tok <= 4)
+            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= 6)
+            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
