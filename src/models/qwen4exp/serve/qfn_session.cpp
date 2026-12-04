@@ -38,7 +38,8 @@ int QfnSession::round_rows(int slots) const {
         else if (slots >= 4 && e_.df2_c4_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c4_cap_));
         return br;
     }
-    return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT));
+    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
+    return std::min(batch_rows(), std::max(slots, dm));
 }
 
 bool QfnSession::measured_rounds() const { return !e_.df2_on || e_.df2_measured_ > 0; }
