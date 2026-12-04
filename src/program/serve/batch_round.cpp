@@ -818,7 +818,7 @@ bool Runtime::batch_round() {
     // a model that measures its rounds serves one ready slot while the others wait where that measured more tokens a ms: the
     // slot served last keeps its turn while it runs (its solo windows stay bound), else the one that started first
     const int n_ready = (int) act.size();
-    const bool serial_measured = n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() &&
+    const bool serial_measured = !o.deterministic_parity && n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() &&
                                  slot_session(act[0]).batch_rows() > 0;
     if (serial_measured && !serial_policy.batch(n_ready)) {
         int one = -1;
@@ -907,7 +907,7 @@ bool Runtime::batch_round() {
     const Clock::time_point round0 = Clock::now();
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
     // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
-    const bool measured = slot_session(act[0]).measured_rounds();
+    const bool measured = !o.deterministic_parity && slot_session(act[0]).measured_rounds();
     const bool spec = !measured || spolicy.draft(n_act);
     const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
     std::vector<SlotWin> wins;
@@ -948,7 +948,9 @@ bool Runtime::batch_round() {
     }
 
     const std::vector<std::vector<size_t>> groups =
-        measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        measured || o.deterministic_parity
+            ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax, o.deterministic_parity)
+            : batch_groups(rows, batch_cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (measured && (n_act > 1 || serial_measured) && ++gp_rounds_ % 256 == 0)
@@ -1050,6 +1052,8 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
+    if (o.deterministic_parity && !batch_on())
+        basalt::log::info("basalt batch", "round groups: %s", gpolicy.describe().c_str());
     if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (measured) spolicy.observe(round_tokens, round_ms);

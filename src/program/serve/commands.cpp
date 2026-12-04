@@ -156,16 +156,18 @@ Flow Runtime::dispatch() {
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
-        if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
+        if (admit_hold)
+            hold_r = o.deterministic_parity ? (next_line(line) ? 1 : -1) : next_line_within(line, kAdmitHoldMs);
         if (hold_r < 0) {
             if (!drain_split_pipeline()) return Flow::error;
             basalt::log::info("basalt serve", "input pipe closed");
             return Flow::quit;
         }
         bool held = hold_r == 1;
-        if (held && line == "TRACE") {   // a TRACE is not the awaited admission: it is answered here (no wait,
-            trace_reply(false);          // the slots decode; gaps_flush answers the dump once it ends) and the
-            held = false;                // hold ends as if no line had come
+        if (held && line == "TRACE") {
+            trace_reply(false);
+            if (o.deterministic_parity) return Flow::next;
+            held = false;
         }
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {

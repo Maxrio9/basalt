@@ -39,12 +39,13 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
             basalt::log::error("basalt", "--deterministic-parity requires single-GPU --serve and static expert tiers");
             return 2;
         }
-        // One GEN at a time. Keep profile hits on the card and compute every decode miss on the CPU.
-        o.batch = 0;
+        // Preserve the solo gate unless the caller explicitly requests multiple slots.
+        if (o.max_running <= 1) o.batch = 0;
         o.suffix_draft = 0;
         o.adapt_swaps = o.peer_adapt_swaps = 0;
         o.pcie_frac = 0;
-        basalt::log::info("basalt", "deterministic parity: solo, fixed MTP width, static decode residency, CPU misses");
+        basalt::log::info("basalt", "deterministic parity: %s, static decode residency, CPU misses",
+                          o.batch > 1 ? "fixed batch scheduling" : "solo, fixed MTP width");
     }
     if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
     if (!o.prefill_given) {

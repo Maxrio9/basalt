@@ -145,7 +145,7 @@ public:
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
     }
     bool prompt_window_ready() {
-        if (halted() || !batch_on()) return false;
+        if (o.deterministic_parity || halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
         return prompt_window_queue(in_lines, bs);
     }
@@ -1420,7 +1420,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
-    const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
+    const bool can_yield = !runtime_.o.deterministic_parity && yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
                            !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
@@ -1465,7 +1465,8 @@ Flow SessionRequest::read_to(int64_t to) {
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
+                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(),
+                runtime_.o.deterministic_parity ? 0 : rt_.batch_running(),
                 rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows());
             const int grid = gs.grid;
@@ -1623,7 +1624,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
-    if (b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
+    if (runtime_.o.deterministic_parity || b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
     {
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
         const std::string want = "BYIELD " + std::to_string(b);

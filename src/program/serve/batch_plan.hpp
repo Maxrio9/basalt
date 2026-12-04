@@ -165,8 +165,12 @@ public:
         return k;
     }
     /// The groups of `rows` (one per slot window) under `cap` rows and `max_segs` segments a group.
-    std::vector<std::vector<size_t>> groups(const std::vector<int>& rows, int cap, size_t max_segs) {
+    std::vector<std::vector<size_t>> groups(const std::vector<int>& rows, int cap, size_t max_segs, bool fixed = false) {
         auto one = batch_groups(rows, cap, max_segs);
+        if (fixed) {
+            ++taken_[std::min<size_t>(one.size(), kArms)];
+            return one;
+        }
         ++round_;
         last_arms_ = 0;
         if (rows.size() < 2 || one.size() > 1) return one;   // a window of more rows than one group takes already splits
