@@ -37,6 +37,7 @@ private:
 
 int QfnEngine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     vis_slot.assign((size_t) std::max(o.batch, 1), SlotVision{});
     commit_open = false;
     df2_fixed_win_ = (int) basalt::core::exp_flag("df2_fixed_win", 0.0);
