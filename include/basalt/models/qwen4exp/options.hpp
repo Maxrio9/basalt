@@ -83,7 +83,7 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
-    std::string drafter;          ///< --drafter: mtp, dflash2 or dflash2-nvfp4 (empty: the block drafter when the pack has one and runs on one card)
+    std::string drafter;          ///< --drafter: mtp, dflash2 or dflash2-nvfp4 (empty: dflash2-nvfp4 for a one-card server whose pack has a dflash2 section, cli/drafter_default.hpp; else the block drafter on one card)
     /// --dflash2 <dir>: a HuggingFace SafeTensors directory (config.json + model.safetensors) for the NVFP4-planed,
     /// graphed DFlash 2 engine (decode/dflash2_nvfp4.hpp); --drafter dflash2-nvfp4 runs the same engine on the pack's
     /// own dflash2 section.  Either one is set instead of `mtp` and `dflash2`.
