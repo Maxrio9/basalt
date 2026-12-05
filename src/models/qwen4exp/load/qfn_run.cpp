@@ -9,12 +9,14 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/drafter_default.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -27,6 +29,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+    int64_t target_width = 0;  // the target's hidden width (pack metadata)
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -46,6 +49,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
+            target_width = gm.n_embd;
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -63,9 +67,27 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
-        // The pack's block drafter defaults on one card. MTP defaults on several cards.
+        // A server on one card runs the pack's dflash2 section on the NVFP4 DFlash 2 engine (as --drafter dflash2-nvfp4)
+        // when the command line chooses no drafter and no --spec 0/1 (cli/drafter_default.hpp).  Otherwise the pack's
+        // block drafter defaults on one card and MTP defaults on several cards.
         // --dflash2 <dir> and --drafter dflash2-nvfp4 run the NVFP4 DFlash 2 engine (decode/dflash2_nvfp4.hpp) instead:
         // the external directory's drafter or the pack's own dflash2 section, neither the MTP nor the BF16 block drafter
+        {
+            cli::DrafterDefaultInputs din;
+            din.drafter_given = !o.drafter.empty();
+            din.dflash2_dir_given = !o.dflash2_dir.empty();
+            din.pack_has_dflash2 = !srcs.dflash2.empty();
+            din.one_card = o.gpus.mode == basalt::program::GpuMode::One;
+            din.serve = o.serve;
+            din.spec_given = o.spec_given;
+            din.spec = o.spec;
+            din.n_embd = target_width;
+            din.df2_width = kQ4Df2Width;
+            if (cli::nvfp4_drafter_by_default(din)) {
+                o.drafter = "dflash2-nvfp4";
+                basalt::log::info("basalt", "drafter: the pack's dflash2 section on the NVFP4 engine (default; --drafter or --spec 0 overrides)");
+            }
+        }
         if (o.drafter == "dflash2-nvfp4" && o.dflash2_dir.empty() && srcs.dflash2.empty())
             return fatal_start_error(o.model + " has no dflash2 section (--drafter dflash2-nvfp4; or --dflash2 <dir>)");
         const bool nvfp4_df2 = o.df2_nvfp4();
