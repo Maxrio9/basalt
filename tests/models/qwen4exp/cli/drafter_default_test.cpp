@@ -3,6 +3,7 @@
 #include "models/qwen4exp/cli/drafter_default.hpp"
 
 #include <cstdio>
+#include <initializer_list>
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
